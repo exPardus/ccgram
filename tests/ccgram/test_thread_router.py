@@ -1,6 +1,13 @@
+from copy import deepcopy
+from datetime import UTC, datetime
+
 import pytest
 
+from ccgram.interface_bridge.binding import BindingStore
 from ccgram.thread_router import _RETIRED_TOPIC_LIMIT, ThreadRouter
+
+
+NOW = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -595,3 +602,108 @@ class TestScheduleSave:
         router._schedule_save = lambda: calls.append(1)
         router.set_display_name("@1", "proj")
         assert len(calls) == 1
+
+
+class TestDormantRoutePredicate:
+    def test_disabling_retired_mirror_preserves_serialized_routes_but_removes_routing(
+        self, router: ThreadRouter, tmp_path
+    ) -> None:
+        router.bind_thread(101, 11, "@3")
+        router.bind_thread(202, 22, "@3", chat_id=202)
+        router.bind_thread(303, 33, "@4", chat_id=303)
+        before = deepcopy(router.to_dict())
+        store = BindingStore.create(tmp_path / "bridge.json", key=b"k" * 32)
+
+        disabled = store.disable_legacy_routes(
+            router,
+            source_window_id="@3",
+            reason="direct-cutover",
+            now=NOW,
+        )
+
+        assert disabled == 2
+        assert router.get_window_for_thread(101, 11) is None
+        assert router.get_window_for_thread(202, 22, 202) is None
+        assert router.get_thread_for_window(101, "@3") is None
+        assert router.get_all_thread_windows(101) == {}
+        assert router.get_window_for_chat_thread(101, 11) is None
+        assert router.has_window("@3") is False
+        assert router.has_window_for_user(101, "@3") is False
+        assert set(router.iter_thread_bindings_with_chat()) == {(303, 303, 33, "@4")}
+        assert list(router.iter_thread_bindings()) == [(303, 33, "@4")]
+        assert router.to_dict() == before
+        assert store.legacy_route_is_disabled(101, 11, None, "@3")
+        assert store.legacy_route_is_disabled(202, 22, 202, "@3")
+
+    def test_restart_reloads_overlay_without_reviving_dormant_routes(
+        self, router: ThreadRouter, tmp_path
+    ) -> None:
+        path = tmp_path / "bridge.json"
+        router.bind_thread(101, 11, "@3", chat_id=101)
+        router.bind_thread(202, 22, "@3", chat_id=202)
+        before = deepcopy(router.to_dict())
+        store = BindingStore.create(path, key=b"k" * 32)
+        store.disable_legacy_routes(
+            router,
+            source_window_id="@3",
+            reason="direct-cutover",
+            now=NOW,
+        )
+
+        restored_router = ThreadRouter(
+            schedule_save=lambda: None,
+            has_window_state=lambda _wid: False,
+        )
+        restored_router.from_dict(before)
+        restored_store = BindingStore(path, hmac_key=b"k" * 32)
+        restored_store.install_route_predicate(restored_router)
+
+        assert restored_router.get_window_for_thread(101, 11, 101) is None
+        assert restored_router.get_window_for_thread(202, 22, 202) is None
+        assert list(restored_router.iter_thread_bindings()) == []
+        assert restored_router.to_dict() == before
+
+    def test_restart_normalization_does_not_mutate_dormant_preimages(
+        self, router: ThreadRouter, tmp_path
+    ) -> None:
+        path = tmp_path / "bridge.json"
+        router.thread_bindings = {101: {11: "@3", 12: "@3"}}
+        router.group_chat_ids = {"101:11": -100}
+        before = deepcopy(router.to_dict())
+        store = BindingStore.create(path, key=b"k" * 32)
+        store.disable_legacy_routes(
+            router,
+            source_window_id="@3",
+            reason="direct-cutover",
+            now=NOW,
+        )
+
+        restored_router = ThreadRouter(
+            schedule_save=lambda: None,
+            has_window_state=lambda _wid: False,
+        )
+        BindingStore(path, hmac_key=b"k" * 32).install_route_predicate(restored_router)
+
+        repaired = restored_router.from_dict(before)
+
+        assert repaired is False
+        assert restored_router.to_dict() == before
+        assert list(restored_router.iter_thread_bindings()) == []
+
+    def test_chat_metadata_update_cannot_rebind_a_dormant_route(
+        self, router: ThreadRouter, tmp_path
+    ) -> None:
+        router.bind_thread(101, 11, "@3")
+        store = BindingStore.create(tmp_path / "bridge.json", key=b"k" * 32)
+        store.disable_legacy_routes(
+            router,
+            source_window_id="@3",
+            reason="direct-cutover",
+            now=NOW,
+        )
+        before = deepcopy(router.to_dict())
+
+        router.set_group_chat_id(101, 11, -100)
+
+        assert router.to_dict() == before
+        assert router.get_window_for_thread(101, 11) is None

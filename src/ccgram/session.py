@@ -289,6 +289,17 @@ class SessionManager:
         aliases = self._unique_window_aliases(windows, "alias_window_ids")
         legacy_aliases = self._unique_window_aliases(windows, "legacy_alias_window_ids")
         aliases.update(legacy_aliases)
+        aliases = {
+            alias_id: canonical_id
+            for alias_id, canonical_id in aliases.items()
+            if not thread_router.has_disabled_route_for_window(alias_id)
+            and not thread_router.has_disabled_route_for_window(canonical_id)
+        }
+        legacy_aliases = {
+            alias_id: canonical_id
+            for alias_id, canonical_id in legacy_aliases.items()
+            if alias_id in aliases
+        }
         if not aliases:
             return
 
@@ -385,6 +396,8 @@ class SessionManager:
             recover_stale_ids_by_name=getattr(
                 caps, "recovers_stale_ids_by_name", False
             ),
+            route_is_disabled=thread_router.legacy_route_is_disabled,
+            window_is_disabled=thread_router.has_disabled_route_for_window,
         )
 
         if changed:
@@ -444,6 +457,7 @@ class SessionManager:
         # Collect window_ids that are "in use" (bound or have window_states)
         in_use = set(self.window_states.keys())
         in_use.update(thread_router.all_bound_window_ids())
+        in_use.update(thread_router.disabled_route_window_ids())
         in_use_lookup = {canonical_window_id(wid) for wid in in_use}
 
         # Prune window_display_names for dead windows not in use and not live
@@ -459,6 +473,7 @@ class SessionManager:
             f"{user_id}:{thread_id}"
             for user_id, thread_id, _ in thread_router.iter_thread_bindings()
         }
+        bound_keys.update(thread_router.disabled_route_group_keys())
 
         # Prune group_chat_ids for unbound threads (unless skipped)
         stale_chat = (
@@ -566,9 +581,13 @@ class SessionManager:
             if canonical_window_id(wid) in live_lookup:
                 live_binding_count += 1
 
+        disabled_window_ids = thread_router.disabled_route_window_ids()
+
         session_map_wids = self._get_session_map_window_ids()
         session_map_lookup = {canonical_window_id(wid) for wid in session_map_wids}
-        bound_lookup = {canonical_window_id(wid) for wid in bound_window_ids}
+        bound_lookup = {
+            canonical_window_id(wid) for wid in bound_window_ids | disabled_window_ids
+        }
 
         # 1. Legacy Herdr bindings are retained for archive/rollback but never
         # actioned or implicitly remapped. Report their explicit rebind path
@@ -603,7 +622,7 @@ class SessionManager:
                 )
 
         # 3. Orphaned display names
-        in_use = set(self.window_states.keys()) | bound_window_ids
+        in_use = set(self.window_states.keys()) | bound_window_ids | disabled_window_ids
         in_use_lookup = {canonical_window_id(wid) for wid in in_use}
         for wid in thread_router.window_display_names:
             if (
@@ -624,6 +643,7 @@ class SessionManager:
             f"{user_id}:{thread_id}"
             for user_id, thread_id, _ in thread_router.iter_thread_bindings()
         }
+        bound_keys.update(thread_router.disabled_route_group_keys())
         for key in thread_router.group_chat_ids:
             if key not in bound_keys:
                 issues.append(
@@ -728,7 +748,11 @@ class SessionManager:
             canonical_window_id(wid) for wid in self._get_session_map_window_ids()
         }
         bound_lookup = {
-            canonical_window_id(wid) for wid in thread_router.all_bound_window_ids()
+            canonical_window_id(wid)
+            for wid in (
+                thread_router.all_bound_window_ids()
+                | thread_router.disabled_route_window_ids()
+            )
         }
 
         stale = [

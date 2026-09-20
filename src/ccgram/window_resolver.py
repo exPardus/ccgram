@@ -354,11 +354,15 @@ def _resolve_window_states(
     live_ids: set[str],
     window_id_predicate: Callable[[str], bool],
     recover_stale_ids_by_name: bool,
+    window_is_disabled: Callable[[str], bool] | None,
 ) -> bool:
     """Re-resolve window_states dict in-place. Returns True if changed."""
     changed = False
     new_states: dict = {}
     for key, ws in window_states.items():
+        if window_is_disabled is not None and window_is_disabled(key):
+            new_states[key] = ws
+            continue
         if window_id_predicate(key):
             if canonical_window_id(key) in live_ids:
                 new_states[key] = ws
@@ -404,12 +408,16 @@ def _resolve_thread_bindings(
     live_ids: set[str],
     window_id_predicate: Callable[[str], bool],
     recover_stale_ids_by_name: bool,
+    route_is_disabled: Callable[[int, int, str], bool] | None,
 ) -> bool:
     """Re-resolve thread_bindings dict in-place. Returns True if changed."""
     changed = False
     for uid, bindings in thread_bindings.items():
         new_bindings: dict[int, str] = {}
         for tid, val in bindings.items():
+            if route_is_disabled is not None and route_is_disabled(uid, tid, val):
+                new_bindings[tid] = val
+                continue
             if window_id_predicate(val):
                 if canonical_window_id(val) in live_ids:
                     new_bindings[tid] = val
@@ -452,12 +460,16 @@ def _resolve_offsets(
     live_ids: set[str],
     window_id_predicate: Callable[[str], bool],
     recover_stale_ids_by_name: bool,
+    window_is_disabled: Callable[[str], bool] | None,
 ) -> bool:
     """Re-resolve user_window_offsets dict in-place. Returns True if changed."""
     changed = False
     for _uid, offsets in user_window_offsets.items():
         new_offsets: dict[str, int] = {}
         for key, offset in offsets.items():
+            if window_is_disabled is not None and window_is_disabled(key):
+                new_offsets[key] = offset
+                continue
             if window_id_predicate(key):
                 if canonical_window_id(key) in live_ids:
                     new_offsets[key] = offset
@@ -488,6 +500,8 @@ def resolve_stale_ids(
     ids_stable: bool = True,
     window_id_predicate: Callable[[str], bool],
     recover_stale_ids_by_name: bool,
+    route_is_disabled: Callable[[int, int, str], bool] | None = None,
+    window_is_disabled: Callable[[str], bool] | None = None,
 ) -> bool:
     """Re-resolve persisted window IDs against live multiplexer windows.
 
@@ -522,6 +536,7 @@ def resolve_stale_ids(
         live_ids,
         window_id_predicate,
         recover_stale_ids_by_name,
+        window_is_disabled,
     )
     changed |= _resolve_thread_bindings(
         thread_bindings,
@@ -531,6 +546,7 @@ def resolve_stale_ids(
         live_ids,
         window_id_predicate,
         recover_stale_ids_by_name,
+        route_is_disabled,
     )
     changed |= _resolve_offsets(
         user_window_offsets,
@@ -539,5 +555,6 @@ def resolve_stale_ids(
         live_ids,
         window_id_predicate,
         recover_stale_ids_by_name,
+        window_is_disabled,
     )
     return changed

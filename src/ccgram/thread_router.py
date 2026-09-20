@@ -36,6 +36,8 @@ logger = structlog.get_logger()
 
 _RETIRED_TOPIC_LIMIT = 100
 
+DisabledRoutePredicate = Callable[[int, int | None, int, str], bool]
+
 
 @dataclass(frozen=True)
 class RetiredTopic:
@@ -89,6 +91,7 @@ class ThreadRouter:
         schedule_save: Callable[[], None],
         has_window_state: Callable[[str], bool],
         default_group_id: int | None = None,
+        route_is_disabled: DisabledRoutePredicate | None = None,
     ) -> None:
         self.thread_bindings: dict[int, dict[int, str]] = {}
         # Chat-scoped bindings preserve Telegram's chat-local thread identity.
@@ -108,6 +111,11 @@ class ThreadRouter:
         self._next_retired_sequence = 1
         self._schedule_save: Callable[[], None] = schedule_save
         self._has_window_state: Callable[[str], bool] = has_window_state
+        self._route_is_disabled: DisabledRoutePredicate = (
+            route_is_disabled
+            if route_is_disabled is not None
+            else lambda _user_id, _chat_id, _thread_id, _window_id: False
+        )
 
     def reset(self) -> None:
         """Clear all state.  Used for test isolation."""
@@ -124,6 +132,60 @@ class ThreadRouter:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def set_disabled_route_predicate(self, predicate: DisabledRoutePredicate) -> None:
+        """Install an external, non-serialized dormant-route overlay."""
+        self._route_is_disabled = predicate
+
+    def _disabled(
+        self,
+        user_id: int,
+        chat_id: int | None,
+        thread_id: int,
+        window_id: str,
+    ) -> bool:
+        return self._route_is_disabled(user_id, chat_id, thread_id, window_id)
+
+    def legacy_route_is_disabled(
+        self, user_id: int, thread_id: int, window_id: str
+    ) -> bool:
+        """Predicate adapter for startup reconciliation of legacy bindings."""
+        chat_id = self.group_chat_ids.get(f"{user_id}:{thread_id}")
+        return self._disabled(user_id, chat_id, thread_id, window_id)
+
+    def disabled_route_window_ids(self) -> set[str]:
+        """Return raw window IDs retained only as dormant preimages."""
+        disabled: set[str] = set()
+        for user_id, bindings in self.thread_bindings.items():
+            for thread_id, window_id in bindings.items():
+                if self.legacy_route_is_disabled(user_id, thread_id, window_id):
+                    disabled.add(window_id)
+        for (
+            user_id,
+            chat_id,
+            thread_id,
+        ), window_id in self.chat_thread_bindings.items():
+            if self._disabled(user_id, chat_id, thread_id, window_id):
+                disabled.add(window_id)
+        return disabled
+
+    def has_disabled_route_for_window(self, window_id: str) -> bool:
+        """Return whether a raw window identity belongs to any dormant route."""
+        wanted = canonical_window_id(window_id)
+        return any(
+            canonical_window_id(disabled_window_id) == wanted
+            for disabled_window_id in self.disabled_route_window_ids()
+        )
+
+    def disabled_route_group_keys(self) -> set[str]:
+        """Return legacy chat metadata keys preserved by dormant routes."""
+        return {
+            f"{user_id}:{thread_id}"
+            for user_id, bindings in self.thread_bindings.items()
+            for thread_id, window_id in bindings.items()
+            if f"{user_id}:{thread_id}" in self.group_chat_ids
+            and self.legacy_route_is_disabled(user_id, thread_id, window_id)
+        }
 
     def _rebuild_reverse_index(self) -> None:
         """Rebuild _window_to_thread from thread_bindings."""
@@ -163,6 +225,8 @@ class ThreadRouter:
                 chat_id = self.group_chat_ids.get(metadata_key)
                 if not isinstance(chat_id, int) or isinstance(chat_id, bool):
                     continue
+                if self._disabled(user_id, chat_id, thread_id, window_id):
+                    continue
                 del bindings[thread_id]
                 scoped_key = (user_id, chat_id, thread_id)
                 # A natively scoped row is the newer, unambiguous record for
@@ -177,9 +241,12 @@ class ThreadRouter:
     def _dedup_thread_bindings(self) -> bool:
         """Enforce 1 window = 1 thread.  Keep highest thread_id per window."""
         changed = False
-        for _uid, bindings in self.thread_bindings.items():
+        for user_id, bindings in self.thread_bindings.items():
             window_threads: dict[str, list[int]] = {}
             for tid, wid in bindings.items():
+                chat_id = self.group_chat_ids.get(f"{user_id}:{tid}")
+                if self._disabled(user_id, chat_id, tid, wid):
+                    continue
                 window_threads.setdefault(wid, []).append(tid)
             for wid, tids in window_threads.items():
                 if len(tids) > 1:
@@ -203,6 +270,8 @@ class ThreadRouter:
         changed = False
         window_bindings: dict[tuple[int, str], list[tuple[int, int, int]]] = {}
         for key, wid in self.chat_thread_bindings.items():
+            if self._disabled(key[0], key[1], key[2], wid):
+                continue
             window_bindings.setdefault((key[1], wid), []).append(key)
         for (chat_id, wid), keys in window_bindings.items():
             if len(keys) <= 1:
@@ -549,15 +618,25 @@ class ThreadRouter:
     ) -> str | None:
         """Look up a window, disambiguating chat-scoped Telegram threads."""
         if chat_id is not None:
-            return self.chat_thread_bindings.get((user_id, chat_id, thread_id))
+            window_id = self.chat_thread_bindings.get((user_id, chat_id, thread_id))
+            if window_id is None or self._disabled(
+                user_id, chat_id, thread_id, window_id
+            ):
+                return None
+            return window_id
         bindings = self.thread_bindings.get(user_id, {})
         matches = {
             wid
-            for (uid, _chat, tid), wid in self.chat_thread_bindings.items()
-            if uid == user_id and tid == thread_id
+            for (uid, bound_chat, tid), wid in self.chat_thread_bindings.items()
+            if uid == user_id
+            and tid == thread_id
+            and not self._disabled(uid, bound_chat, tid, wid)
         }
         legacy = bindings.get(thread_id)
-        if legacy is not None:
+        legacy_chat = self.group_chat_ids.get(f"{user_id}:{thread_id}")
+        if legacy is not None and not self._disabled(
+            user_id, legacy_chat, thread_id, legacy
+        ):
             matches.add(legacy)
         return next(iter(matches)) if len(matches) == 1 else None
 
@@ -566,22 +645,45 @@ class ThreadRouter:
     ) -> int | None:
         """Reverse lookup for legacy or chat-scoped bindings."""
         if chat_id is not None:
-            return self._chat_window_to_thread.get((user_id, chat_id, window_id))
+            thread_id = self._chat_window_to_thread.get((user_id, chat_id, window_id))
+            if thread_id is None or self._disabled(
+                user_id, chat_id, thread_id, window_id
+            ):
+                return None
+            return thread_id
         legacy = self._window_to_thread.get((user_id, window_id))
-        if legacy is not None:
+        legacy_chat = (
+            None if legacy is None else self.group_chat_ids.get(f"{user_id}:{legacy}")
+        )
+        if legacy is not None and not self._disabled(
+            user_id, legacy_chat, legacy, window_id
+        ):
             return legacy
         matches = [
             tid
-            for (uid, _chat, wid), tid in self._chat_window_to_thread.items()
-            if uid == user_id and wid == window_id
+            for (uid, bound_chat, wid), tid in self._chat_window_to_thread.items()
+            if uid == user_id
+            and wid == window_id
+            and not self._disabled(uid, bound_chat, tid, wid)
         ]
         return matches[0] if len(matches) == 1 else None
 
     def get_all_thread_windows(self, user_id: int) -> dict[int, str]:
         """Get all thread bindings for a user, including chat-scoped ones."""
-        result = dict(self.thread_bindings.get(user_id, {}))
-        for (uid, _chat_id, thread_id), window_id in self.chat_thread_bindings.items():
-            if uid == user_id:
+        result = {
+            thread_id: window_id
+            for thread_id, window_id in self.thread_bindings.get(user_id, {}).items()
+            if not self._disabled(
+                user_id,
+                self.group_chat_ids.get(f"{user_id}:{thread_id}"),
+                thread_id,
+                window_id,
+            )
+        }
+        for (uid, chat_id, thread_id), window_id in self.chat_thread_bindings.items():
+            if uid == user_id and not self._disabled(
+                uid, chat_id, thread_id, window_id
+            ):
                 result[thread_id] = window_id
         return result
 
@@ -603,20 +705,15 @@ class ThreadRouter:
         """Check if any user has a binding to this window_id."""
         wanted = canonical_window_id(window_id)
         return any(
-            canonical_window_id(wid) == wanted for (_, wid) in self._window_to_thread
-        ) or any(
-            canonical_window_id(wid) == wanted
-            for wid in self.chat_thread_bindings.values()
+            canonical_window_id(bound_window_id) == wanted
+            for _, _, _, bound_window_id in self.iter_thread_bindings_with_chat()
         )
 
     def has_window_for_user(self, user_id: int, window_id: str) -> bool:
         wanted = canonical_window_id(window_id)
         return any(
-            uid == user_id and canonical_window_id(wid) == wanted
-            for (uid, _chat, _thread), wid in self.chat_thread_bindings.items()
-        ) or any(
-            uid == user_id and canonical_window_id(wid) == wanted
-            for (uid, wid) in self._window_to_thread
+            uid == user_id and canonical_window_id(bound_window_id) == wanted
+            for uid, _, _, bound_window_id in self.iter_thread_bindings_with_chat()
         )
 
     def iter_thread_bindings_with_chat(
@@ -625,9 +722,12 @@ class ThreadRouter:
         """Iterate bindings with chat identity when available."""
         for user_id, bindings in self.thread_bindings.items():
             for thread_id, window_id in bindings.items():
+                chat_id = self.group_chat_ids.get(f"{user_id}:{thread_id}")
+                if self._disabled(user_id, chat_id, thread_id, window_id):
+                    continue
                 yield (
                     user_id,
-                    self.group_chat_ids.get(f"{user_id}:{thread_id}"),
+                    chat_id,
                     thread_id,
                     window_id,
                 )
@@ -636,18 +736,18 @@ class ThreadRouter:
             chat_id,
             thread_id,
         ), window_id in self.chat_thread_bindings.items():
+            if self._disabled(user_id, chat_id, thread_id, window_id):
+                continue
             yield user_id, chat_id, thread_id, window_id
 
     def iter_thread_bindings(self) -> Iterator[tuple[int, int, str]]:
         """Iterate all thread bindings as (user_id, thread_id, window_id)."""
-        for user_id, bindings in self.thread_bindings.items():
-            for thread_id, window_id in bindings.items():
-                yield user_id, thread_id, window_id
         for (
             user_id,
             _chat_id,
             thread_id,
-        ), window_id in self.chat_thread_bindings.items():
+            window_id,
+        ) in self.iter_thread_bindings_with_chat():
             yield user_id, thread_id, window_id
 
     def all_bound_window_ids(self) -> set[str]:
@@ -676,7 +776,11 @@ class ThreadRouter:
         """Store a chat ID, promoting an existing legacy binding when present."""
         bindings = self.thread_bindings.get(user_id)
         if bindings and thread_id in bindings:
-            window_id = bindings.pop(thread_id)
+            window_id = bindings[thread_id]
+            stored_chat_id = self.group_chat_ids.get(f"{user_id}:{thread_id}")
+            if self._disabled(user_id, stored_chat_id, thread_id, window_id):
+                return
+            bindings.pop(thread_id)
             self._window_to_thread.pop((user_id, window_id), None)
             if not bindings:
                 self.thread_bindings.pop(user_id, None)
@@ -702,21 +806,29 @@ class ThreadRouter:
         Falls back to user_id for direct messages.
         """
         active_chat_id = _active_chat_id.get()
-        if (
-            active_chat_id is not None
-            and thread_id is not None
-            and (user_id, active_chat_id, thread_id) in self.chat_thread_bindings
-        ):
-            return active_chat_id
+        if active_chat_id is not None and thread_id is not None:
+            active_window = self.chat_thread_bindings.get(
+                (user_id, active_chat_id, thread_id)
+            )
+            if active_window is not None and not self._disabled(
+                user_id, active_chat_id, thread_id, active_window
+            ):
+                return active_chat_id
         if thread_id is not None:
             key = f"{user_id}:{thread_id}"
             group_id = self.group_chat_ids.get(key)
-            if group_id is not None:
+            legacy_window = self.thread_bindings.get(user_id, {}).get(thread_id)
+            if group_id is not None and (
+                legacy_window is None
+                or not self._disabled(user_id, group_id, thread_id, legacy_window)
+            ):
                 return group_id
             chats = {
                 chat_id
-                for (uid, chat_id, tid) in self.chat_thread_bindings
-                if uid == user_id and tid == thread_id
+                for (uid, chat_id, tid), window_id in self.chat_thread_bindings.items()
+                if uid == user_id
+                and tid == thread_id
+                and not self._disabled(uid, chat_id, tid, window_id)
             }
             if len(chats) == 1:
                 return next(iter(chats))
@@ -733,7 +845,9 @@ class ThreadRouter:
                 bound_chat,
                 bound_thread,
             ), wid in self.chat_thread_bindings.items()
-            if bound_chat == chat_id and bound_thread == thread_id
+            if bound_chat == chat_id
+            and bound_thread == thread_id
+            and not self._disabled(user_id, bound_chat, bound_thread, wid)
         ]
         if len(scoped) == 1:
             return scoped[0]
@@ -742,8 +856,11 @@ class ThreadRouter:
             if not window_id:
                 continue
             key = f"{user_id}:{thread_id}"
-            resolved_chat = self.group_chat_ids.get(key, user_id)
-            if resolved_chat == chat_id:
+            stored_chat = self.group_chat_ids.get(key)
+            resolved_chat = stored_chat if stored_chat is not None else user_id
+            if resolved_chat == chat_id and not self._disabled(
+                user_id, stored_chat, thread_id, window_id
+            ):
                 return window_id
         return None
 

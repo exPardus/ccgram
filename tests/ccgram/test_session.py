@@ -205,6 +205,32 @@ class TestLegacyHerdrAliasConvergence:
         assert thread_router.get_window_for_thread(7, 41) == alias
         assert resolve_window_alias(alias) == alias
 
+    def test_alias_reconciliation_preserves_dormant_route_preimages(
+        self, mgr: SessionManager, monkeypatch
+    ) -> None:
+        thread_router.bind_thread(101, 11, "@3")
+        thread_router.bind_thread(202, 22, "@3", chat_id=202)
+        before = json.loads(json.dumps(thread_router.to_dict()))
+        thread_router.set_disabled_route_predicate(
+            lambda _user_id, _chat_id, _topic_id, window_id: window_id == "@3"
+        )
+        monkeypatch.setattr(mgr, "_backup_identity_migration_state", lambda: True)
+        monkeypatch.setattr(
+            session_map_sync, "rename_session_map_entries", lambda _entries: True
+        )
+
+        mgr.reconcile_window_aliases(
+            [
+                SimpleNamespace(
+                    window_id="@9",
+                    alias_window_ids=("@3",),
+                    legacy_alias_window_ids=(),
+                )
+            ]
+        )
+
+        assert thread_router.to_dict() == before
+
 
 class TestThreadBindings:
     def test_bind_and_get(self, mgr: SessionManager) -> None:
@@ -1627,6 +1653,26 @@ class TestResolveStaleIdsPreservesDeadBindings:
             await mgr.resolve_stale_ids()
 
         assert thread_router.get_window_for_thread(100, 1) == "@1"
+
+    async def test_restart_does_not_rebind_dormant_route_by_display_name(
+        self, mgr: SessionManager
+    ) -> None:
+        thread_router.bind_thread(100, 1, "@3", window_name="fleet")
+        before = json.loads(json.dumps(thread_router.to_dict()))
+        thread_router.set_disabled_route_predicate(
+            lambda _user_id, _chat_id, _topic_id, window_id: window_id == "@3"
+        )
+        replacement = SimpleNamespace(window_id="@9", window_name="fleet")
+
+        with patch(
+            "ccgram.session.list_windows_for_reconciliation",
+            AsyncMock(return_value=[replacement]),
+        ):
+            await mgr.resolve_stale_ids()
+
+        assert thread_router.thread_bindings == {100: {1: "@3"}}
+        assert thread_router.get_window_for_thread(100, 1) is None
+        assert thread_router.to_dict() == before
 
     async def test_dead_window_state_preserved(self, mgr: SessionManager) -> None:
         thread_router.bind_thread(100, 1, "@1", window_name="proj")
