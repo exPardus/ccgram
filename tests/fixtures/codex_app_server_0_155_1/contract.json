@@ -1,0 +1,45 @@
+{
+  "codex_version": "0.155.1",
+  "generated_schema_manifest_sha256": "0e8d8c9d679fee54544f595d779e37156ad413e3f253404412a9752cdec6e44a",
+  "v2_bundle_sha256": "f0402dc8ce8d278108f1e68e9d46ec7e59ddd9d153f5e70668d84d56f258dda3",
+  "wire_has_jsonrpc_member": false,
+  "message_phases": [
+    "commentary",
+    "final_answer"
+  ],
+  "thread_status_types": [
+    "notLoaded",
+    "idle",
+    "systemError",
+    "active"
+  ],
+  "thread_item_types": [
+    "userMessage",
+    "hookPrompt",
+    "agentMessage",
+    "functionCallOutput",
+    "plan",
+    "reasoning",
+    "commandExecution",
+    "fileChange",
+    "mcpToolCall",
+    "dynamicToolCall",
+    "collabAgentToolCall",
+    "subAgentActivity",
+    "webSearch",
+    "imageView",
+    "sleep",
+    "imageGeneration",
+    "enteredReviewMode",
+    "exitedReviewMode",
+    "contextCompaction"
+  ],
+  "request_methods": [
+    "initialize",
+    "thread/read",
+    "thread/resume",
+    "thread/items/list",
+    "turn/start",
+    "turn/steer"
+  ]
+}
