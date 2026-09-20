@@ -295,6 +295,238 @@ def test_unknown_protocol_input_is_a_fault(mutation: str) -> None:
         decode_server_message(mutated_fixture(mutation))
 
 
+@pytest.mark.parametrize("phase", [{}, []])
+def test_non_scalar_agent_phase_is_a_protocol_fault(phase: object) -> None:
+    value = item_completed_fixture()
+    value["params"]["item"]["phase"] = phase
+
+    with pytest.raises(ProtocolFault):
+        decode_server_message(value)
+
+
+@pytest.mark.parametrize("detail", ["medium", {}, []])
+def test_invalid_image_detail_is_a_protocol_fault(detail: object) -> None:
+    value = user_item_completed_fixture()
+    value["params"]["item"]["content"] = [
+        {"type": "image", "url": "data:image/png;base64,AA==", "detail": detail}
+    ]
+
+    with pytest.raises(ProtocolFault):
+        decode_server_message(value)
+
+
+@pytest.mark.parametrize(
+    "questions",
+    [
+        [{}],
+        [{"title": "Choose", "options": [1]}],
+        [{"title": "Choose", "future": True}],
+    ],
+)
+def test_invalid_async_questions_are_protocol_faults(questions: object) -> None:
+    value = item_completed_fixture()
+    value["params"]["item"]["questions"] = questions
+
+    with pytest.raises(ProtocolFault):
+        decode_server_message(value)
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        (
+            "memoryCitation",
+            {"entries": [{"path": "x", "lineStart": 1}], "threadIds": []},
+        ),
+        ("memoryCitation", {"entries": [], "threadIds": [1]}),
+    ],
+)
+def test_invalid_memory_citations_are_protocol_faults(
+    field: str, invalid: object
+) -> None:
+    value = item_completed_fixture()
+    value["params"]["item"][field] = invalid
+
+    with pytest.raises(ProtocolFault):
+        decode_server_message(value)
+
+
+@pytest.mark.parametrize(
+    "element",
+    [
+        {},
+        {"byteRange": {"start": -1, "end": 1}},
+        {"byteRange": {"start": 0, "end": 1}, "placeholder": 1},
+    ],
+)
+def test_invalid_text_elements_are_protocol_faults(element: object) -> None:
+    value = user_item_completed_fixture()
+    value["params"]["item"]["content"][0]["text_elements"] = [element]
+
+    with pytest.raises(ProtocolFault):
+        decode_server_message(value)
+
+
+def test_decodes_valid_nested_message_shapes() -> None:
+    agent = item_completed_fixture()
+    agent["params"]["item"]["memoryCitation"] = {
+        "entries": [
+            {"path": "memory.md", "lineStart": 1, "lineEnd": 2, "note": "used"}
+        ],
+        "threadIds": ["source-thread"],
+    }
+    agent["params"]["item"]["questions"] = [
+        {"title": "Choose", "options": ["one", "two"]}
+    ]
+    user = user_item_completed_fixture()
+    user["params"]["item"]["content"] = [
+        {
+            "type": "text",
+            "text": "@file",
+            "text_elements": [
+                {
+                    "byteRange": {"start": 0, "end": 5},
+                    "placeholder": "file",
+                }
+            ],
+        },
+        {"type": "image", "url": "data:image/png;base64,AA==", "detail": "high"},
+    ]
+
+    assert isinstance(decode_server_message(agent), ItemCompleted)
+    assert isinstance(decode_server_message(user), ItemCompleted)
+
+
+@pytest.mark.parametrize(
+    ("item_type", "nested"),
+    [
+        ("hookPrompt", {"fragments": [{"text": "hook", "hookRunId": "run"}]}),
+        (
+            "functionCallOutput",
+            {
+                "output": [
+                    {
+                        "type": "input_image",
+                        "image_url": "data:image/png;base64,AA==",
+                        "detail": "original",
+                    }
+                ]
+            },
+        ),
+        (
+            "commandExecution",
+            {
+                "commandActions": [
+                    {"type": "read", "command": "cat x", "name": "x", "path": "x"}
+                ]
+            },
+        ),
+        (
+            "fileChange",
+            {
+                "changes": [
+                    {
+                        "path": "x",
+                        "diff": "",
+                        "kind": {"type": "update", "move_path": None},
+                    }
+                ]
+            },
+        ),
+        (
+            "mcpToolCall",
+            {
+                "appContext": {"connectorId": "connector", "appName": None},
+                "result": {"content": [], "structuredContent": {"opaque": True}},
+                "error": {"message": "none"},
+            },
+        ),
+        (
+            "dynamicToolCall",
+            {"contentItems": [{"type": "inputImage", "imageUrl": "data:x"}]},
+        ),
+        (
+            "collabAgentToolCall",
+            {"agentsStates": {"agent": {"status": "running", "message": None}}},
+        ),
+        (
+            "webSearch",
+            {"action": {"type": "search", "queries": ["one"], "query": None}},
+        ),
+        (
+            "imageGeneration",
+            {
+                "failure": {
+                    "type": "usageLimitExceeded",
+                    "limitId": "images",
+                    "resetsAt": None,
+                }
+            },
+        ),
+    ],
+)
+def test_decodes_valid_known_excluded_nested_variants(
+    item_type: str, nested: dict[str, Any]
+) -> None:
+    value = item_completed_fixture()
+    item = excluded_item_fixture(item_type)
+    item.update(nested)
+    value["params"]["item"] = item
+
+    decoded = decode_server_message(value)
+
+    assert isinstance(decoded, ItemCompleted)
+    assert isinstance(decoded.item, ExcludedThreadItem)
+
+
+@pytest.mark.parametrize("invalid_status", [{}, []])
+def test_non_scalar_turn_status_is_a_protocol_fault(invalid_status: object) -> None:
+    value = {
+        "method": "turn/started",
+        "params": {
+            "threadId": "thread",
+            "turn": {"id": "turn", "items": [], "status": invalid_status},
+        },
+    }
+
+    with pytest.raises(ProtocolFault):
+        decode_server_message(value)
+
+
+@pytest.mark.parametrize(
+    ("item_type", "field", "invalid"),
+    [
+        ("hookPrompt", "fragments", [{}]),
+        (
+            "functionCallOutput",
+            "output",
+            [{"type": "input_image", "image_url": "x", "detail": "medium"}],
+        ),
+        ("commandExecution", "commandActions", [{"type": "read"}]),
+        (
+            "fileChange",
+            "changes",
+            [{"path": "x", "diff": "", "kind": {"type": "future"}}],
+        ),
+        ("mcpToolCall", "result", {"content": "bad"}),
+        ("dynamicToolCall", "contentItems", [{"type": "inputImage"}]),
+        ("collabAgentToolCall", "agentsStates", {"agent": {"status": "future"}}),
+        ("webSearch", "action", {"type": "openPage", "url": 1}),
+        ("imageGeneration", "failure", {"type": "usageLimitExceeded"}),
+    ],
+)
+def test_known_excluded_items_validate_nested_variants(
+    item_type: str, field: str, invalid: object
+) -> None:
+    value = item_completed_fixture()
+    item = excluded_item_fixture(item_type)
+    item[field] = invalid
+    value["params"]["item"] = item
+
+    with pytest.raises(ProtocolFault):
+        decode_server_message(value)
+
+
 @pytest.mark.parametrize(
     "value",
     [

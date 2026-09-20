@@ -6,9 +6,17 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, cast
 
-from .protocol import ProtocolFault, ServerNotification, decode_server_message
+from .protocol import (
+    ProtocolFault,
+    ServerNotification,
+    decode_server_message,
+    decode_thread_item,
+    decode_turn,
+    validate_thread,
+)
 
 
 CODEX_APP_SERVER_0_155_1_SCHEMA_HASH = (
@@ -17,6 +25,14 @@ CODEX_APP_SERVER_0_155_1_SCHEMA_HASH = (
 _MAX_FRAME_BYTES = 8 * 1024 * 1024
 _CLOSE_TIMEOUT_SECONDS = 2.0
 _CLOSED = object()
+
+
+@dataclass(slots=True)
+class _PendingRequest:
+    method: str
+    future: asyncio.Future[Mapping[str, Any]]
+    expected_id: str | None = None
+    cancelled: bool = False
 
 
 class CodexRequestError(RuntimeError):
@@ -37,7 +53,7 @@ class CodexAppServerClient:
         self._process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
-        self._pending: dict[int, asyncio.Future[Mapping[str, Any]]] = {}
+        self._pending: dict[int, _PendingRequest] = {}
         self._seen_response_ids: set[int] = set()
         self._notifications: asyncio.Queue[
             ServerNotification | ProtocolFault | object
@@ -47,6 +63,7 @@ class CodexAppServerClient:
         self._fault: ProtocolFault | None = None
         self._initialized = False
         self._closing = False
+        self._close_task: asyncio.Task[None] | None = None
 
     @property
     def returncode(self) -> int | None:
@@ -102,7 +119,6 @@ class CodexAppServerClient:
             },
             require_initialized=False,
         )
-        self._validate_initialize_result(result)
         await self._notify("initialized")
         self._initialized = True
         return result
@@ -111,9 +127,9 @@ class CodexAppServerClient:
         """Read metadata for exactly one thread, without loading all turns."""
 
         thread_id = self._identifier(thread_id, "thread id")
-        result = await self._request("thread/read", {"threadId": thread_id})
-        self._validate_thread_result(result, thread_id)
-        return result
+        return await self._request(
+            "thread/read", {"threadId": thread_id}, expected_id=thread_id
+        )
 
     async def resume_thread(self, thread_id: str) -> Mapping[str, Any]:
         """Resume one thread and establish event delivery on this connection."""
@@ -122,11 +138,8 @@ class CodexAppServerClient:
         result = await self._request(
             "thread/resume",
             {"threadId": thread_id, "excludeTurns": True},
+            expected_id=thread_id,
         )
-        self._validate_thread_result(result, thread_id)
-        cursor = result.get("itemsBackwardsCursor")
-        if cursor is not None and not isinstance(cursor, str):
-            raise self._pause(ProtocolFault("resume cursor has an invalid shape"))
         return result
 
     async def list_items(
@@ -148,7 +161,6 @@ class CodexAppServerClient:
                 "sortDirection": "desc",
             },
         )
-        self._validate_items_result(result)
         return result
 
     async def start_turn(
@@ -182,6 +194,7 @@ class CodexAppServerClient:
                 "clientUserMessageId": self._identifier(client_id, "client id"),
                 "input": [self._text_input(text)],
             },
+            expected_id=turn_id,
         )
 
     async def notifications(self) -> AsyncIterator[ServerNotification]:
@@ -198,41 +211,81 @@ class CodexAppServerClient:
             yield cast("ServerNotification", value)
 
     async def close(self) -> None:
-        """Close stdin and reap the owned proxy, escalating only on timeout."""
+        """Close stdin and reap the owned proxy within a fixed bound."""
 
-        if self._closing:
-            if self._process is not None:
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(
-                        self._process.wait(), timeout=_CLOSE_TIMEOUT_SECONDS
-                    )
-            return
-        self._closing = True
+        if self._close_task is None:
+            self._closing = True
+            self._close_task = asyncio.create_task(
+                self._close_impl(), name="codex-app-server-close"
+            )
+        try:
+            await asyncio.shield(self._close_task)
+        except asyncio.CancelledError:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(self._close_task)
+            raise
+
+    async def _close_impl(self) -> None:
         process = self._process
         if process is None:
             self._notifications.put_nowait(_CLOSED)
             return
+        try:
+            await asyncio.wait_for(
+                self._shutdown_process(process), timeout=_CLOSE_TIMEOUT_SECONDS * 4
+            )
+        except asyncio.TimeoutError:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(process.wait(), timeout=_CLOSE_TIMEOUT_SECONDS)
+        finally:
+            await self._finish_tasks()
+            self._fail_pending(ProtocolFault("client closed"))
+            self._notifications.put_nowait(_CLOSED)
 
+    async def _shutdown_process(self, process: asyncio.subprocess.Process) -> None:
         if process.stdin is not None and not process.stdin.is_closing():
             process.stdin.close()
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                await process.stdin.wait_closed()
+            with contextlib.suppress(
+                asyncio.CancelledError,
+                asyncio.TimeoutError,
+                BrokenPipeError,
+                ConnectionResetError,
+            ):
+                await asyncio.wait_for(
+                    process.stdin.wait_closed(), timeout=_CLOSE_TIMEOUT_SECONDS
+                )
         try:
             await asyncio.wait_for(process.wait(), timeout=_CLOSE_TIMEOUT_SECONDS)
+            return
         except asyncio.TimeoutError:
-            process.terminate()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=_CLOSE_TIMEOUT_SECONDS)
-            except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=_CLOSE_TIMEOUT_SECONDS)
+            return
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
                 process.kill()
-                await process.wait()
+        await asyncio.wait_for(process.wait(), timeout=_CLOSE_TIMEOUT_SECONDS)
 
-        for task in (self._reader_task, self._stderr_task):
-            if task is not None:
-                with contextlib.suppress(asyncio.CancelledError, ProtocolFault):
-                    await task
-        self._fail_pending(ProtocolFault("client closed"))
-        self._notifications.put_nowait(_CLOSED)
+    async def _finish_tasks(self) -> None:
+        tasks = tuple(
+            task for task in (self._reader_task, self._stderr_task) if task is not None
+        )
+        if not tasks:
+            return
+        try:
+            async with asyncio.timeout(_CLOSE_TIMEOUT_SECONDS):
+                await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.TimeoutError:
+            for task in tasks:
+                task.cancel()
+            with contextlib.suppress(asyncio.TimeoutError):
+                async with asyncio.timeout(_CLOSE_TIMEOUT_SECONDS):
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _request(
         self,
@@ -240,23 +293,32 @@ class CodexAppServerClient:
         params: Mapping[str, Any],
         *,
         require_initialized: bool = True,
+        expected_id: str | None = None,
     ) -> Mapping[str, Any]:
         self._assert_usable(require_initialized=require_initialized)
         loop = asyncio.get_running_loop()
         response: asyncio.Future[Mapping[str, Any]] = loop.create_future()
         request_id = self._next_request_id
         self._next_request_id += 1
-        self._pending[request_id] = response
+        pending = _PendingRequest(method, response, expected_id)
+        self._pending[request_id] = pending
         try:
             await self._write_frame(
                 {"id": request_id, "method": method, "params": dict(params)}
             )
+        except asyncio.CancelledError:
+            pending.cancelled = True
+            raise
         except BaseException:
             self._pending.pop(request_id, None)
             if not response.done():
                 response.cancel()
             raise
-        return await response
+        try:
+            return await asyncio.shield(response)
+        except asyncio.CancelledError:
+            pending.cancelled = True
+            raise
 
     async def _notify(self, method: str) -> None:
         self._assert_usable(require_initialized=False)
@@ -335,38 +397,48 @@ class CodexAppServerClient:
         if response_id in self._seen_response_ids:
             raise ProtocolFault("duplicate response id")
         self._seen_response_ids.add(response_id)
-        future = self._pending.get(response_id)
-        if future is None:
+        pending = self._pending.get(response_id)
+        if pending is None:
             raise ProtocolFault("unsolicited response id")
 
         if "error" in value:
-            error = value["error"]
-            if not isinstance(error, Mapping):
-                raise ProtocolFault("response error has an invalid shape")
-            error_keys = frozenset(error)
-            if not {"code", "message"} <= error_keys or not error_keys <= {
-                "code",
-                "message",
-                "data",
-            }:
-                raise ProtocolFault("response error has an invalid shape")
-            code = error["code"]
-            message = error["message"]
-            if (
-                isinstance(code, bool)
-                or not isinstance(code, int)
-                or not isinstance(message, str)
-            ):
-                raise ProtocolFault("response error has an invalid shape")
-            self._pending.pop(response_id)
-            future.set_exception(CodexRequestError(code, data=error.get("data")))
+            self._settle_error_response(response_id, pending, value["error"])
             return
 
         result = value["result"]
         if not isinstance(result, Mapping):
             raise ProtocolFault("response result must be an object")
+        typed_result = cast("Mapping[str, Any]", result)
+        self._validate_result(pending, typed_result)
         self._pending.pop(response_id)
-        future.set_result(cast("Mapping[str, Any]", result))
+        if not pending.cancelled:
+            pending.future.set_result(typed_result)
+
+    def _settle_error_response(
+        self, response_id: int, pending: _PendingRequest, value: object
+    ) -> None:
+        if not isinstance(value, Mapping):
+            raise ProtocolFault("response error has an invalid shape")
+        error_keys = frozenset(value)
+        if not {"code", "message"} <= error_keys or not error_keys <= {
+            "code",
+            "message",
+            "data",
+        }:
+            raise ProtocolFault("response error has an invalid shape")
+        code = value["code"]
+        message = value["message"]
+        if (
+            isinstance(code, bool)
+            or not isinstance(code, int)
+            or not isinstance(message, str)
+        ):
+            raise ProtocolFault("response error has an invalid shape")
+        self._pending.pop(response_id)
+        if not pending.cancelled:
+            pending.future.set_exception(
+                CodexRequestError(code, data=value.get("data"))
+            )
 
     def _pause(self, fault: ProtocolFault) -> ProtocolFault:
         if self._fault is None:
@@ -378,9 +450,9 @@ class CodexAppServerClient:
     def _fail_pending(self, fault: ProtocolFault) -> None:
         pending = tuple(self._pending.values())
         self._pending.clear()
-        for future in pending:
-            if not future.done():
-                future.set_exception(fault)
+        for request in pending:
+            if not request.cancelled and not request.future.done():
+                request.future.set_exception(fault)
 
     def _assert_usable(self, *, require_initialized: bool) -> None:
         if self._fault is not None:
@@ -406,31 +478,225 @@ class CodexAppServerClient:
             raise ValueError("text must be a non-empty string")
         return {"type": "text", "text": text, "text_elements": []}
 
-    def _validate_initialize_result(self, result: Mapping[str, Any]) -> None:
-        if frozenset(result) != {
-            "userAgent",
-            "codexHome",
-            "platformFamily",
-            "platformOs",
-        } or any(not isinstance(result[key], str) or not result[key] for key in result):
-            raise self._pause(ProtocolFault("initialize result has an invalid shape"))
-
-    def _validate_thread_result(
-        self, result: Mapping[str, Any], expected_thread_id: str
+    def _validate_result(
+        self, pending: _PendingRequest, result: Mapping[str, Any]
     ) -> None:
-        thread = result.get("thread")
-        if not isinstance(thread, Mapping) or thread.get("id") != expected_thread_id:
-            raise self._pause(ProtocolFault("thread response identity mismatch"))
+        if pending.method == "initialize":
+            self._validate_initialize_result(result)
+        elif pending.method == "thread/read":
+            self._validate_thread_read_result(result, pending.expected_id)
+        elif pending.method == "thread/resume":
+            self._validate_thread_resume_result(result, pending.expected_id)
+        elif pending.method == "thread/items/list":
+            self._validate_items_result(result)
+        elif pending.method == "turn/start":
+            self._validate_turn_start_result(result)
+        elif pending.method == "turn/steer":
+            self._validate_turn_steer_result(result, pending.expected_id)
+        else:  # pragma: no cover - all requests originate in this closed client
+            raise ProtocolFault("response method is not pinned")
 
-    def _validate_items_result(self, result: Mapping[str, Any]) -> None:
-        required = {"data", "nextCursor", "backwardsCursor"}
-        if not required <= frozenset(result):
-            raise self._pause(ProtocolFault("item page has an invalid shape"))
-        if not isinstance(result["data"], list):
-            raise self._pause(ProtocolFault("item page data must be a list"))
+    @staticmethod
+    def _exact_result_keys(
+        result: Mapping[str, Any],
+        *,
+        required: frozenset[str],
+        optional: frozenset[str] = frozenset(),
+        name: str,
+    ) -> None:
+        keys = frozenset(result)
+        if not required <= keys or not keys <= required | optional:
+            raise ProtocolFault(f"{name} has an invalid shape")
+
+    @staticmethod
+    def _schema_string(value: object, *, name: str) -> str:
+        if not isinstance(value, str):
+            raise ProtocolFault(f"{name} must be a string")
+        return value
+
+    @classmethod
+    def _nullable_string(cls, value: object, *, name: str) -> str | None:
+        if value is None:
+            return None
+        return cls._schema_string(value, name=name)
+
+    @classmethod
+    def _validate_initialize_result(cls, result: Mapping[str, Any]) -> None:
+        required = frozenset({"userAgent", "codexHome", "platformFamily", "platformOs"})
+        cls._exact_result_keys(result, required=required, name="initialize result")
+        for key in required:
+            cls._schema_string(result[key], name=f"initialize {key}")
+
+    @classmethod
+    def _validate_thread_read_result(
+        cls, result: Mapping[str, Any], expected_thread_id: str | None
+    ) -> None:
+        cls._exact_result_keys(
+            result, required=frozenset({"thread"}), name="thread/read result"
+        )
+        if expected_thread_id is None:
+            raise ProtocolFault("thread/read lost its identity precondition")
+        validate_thread(result["thread"], expected_id=expected_thread_id)
+
+    @classmethod
+    def _validate_thread_resume_result(
+        cls, result: Mapping[str, Any], expected_thread_id: str | None
+    ) -> None:
+        required = frozenset(
+            {
+                "approvalPolicy",
+                "approvalsReviewer",
+                "cwd",
+                "model",
+                "modelProvider",
+                "sandbox",
+                "thread",
+            }
+        )
+        optional = frozenset(
+            {
+                "instructionSources",
+                "itemsBackwardsCursor",
+                "reasoningEffort",
+                "serviceTier",
+                "turnsBackwardsCursor",
+            }
+        )
+        cls._exact_result_keys(
+            result,
+            required=required,
+            optional=optional,
+            name="thread/resume result",
+        )
+        if expected_thread_id is None:
+            raise ProtocolFault("thread/resume lost its identity precondition")
+        validate_thread(result["thread"], expected_id=expected_thread_id)
+        for key in ("cwd", "model", "modelProvider"):
+            cls._schema_string(result[key], name=f"thread/resume {key}")
+        cls._validate_approval_policy(result["approvalPolicy"])
+        reviewer = result["approvalsReviewer"]
+        if not isinstance(reviewer, str) or reviewer not in {
+            "user",
+            "auto_review",
+            "guardian_subagent",
+        }:
+            raise ProtocolFault("thread/resume approvalsReviewer is invalid")
+        cls._validate_sandbox(result["sandbox"])
+        if "instructionSources" in result:
+            sources = result["instructionSources"]
+            if not isinstance(sources, list) or not all(
+                isinstance(source, str) for source in sources
+            ):
+                raise ProtocolFault("thread/resume instructionSources is invalid")
+        for key in ("itemsBackwardsCursor", "turnsBackwardsCursor", "serviceTier"):
+            if key in result:
+                cls._nullable_string(result[key], name=f"thread/resume {key}")
+        effort = result.get("reasoningEffort")
+        if effort is not None and (not isinstance(effort, str) or not effort):
+            raise ProtocolFault("thread/resume reasoningEffort is invalid")
+
+    @classmethod
+    def _validate_approval_policy(cls, value: object) -> None:
+        if isinstance(value, str):
+            if value not in {"untrusted", "on-request", "never"}:
+                raise ProtocolFault("thread/resume approvalPolicy is invalid")
+            return
+        if not isinstance(value, Mapping) or frozenset(value) != {"granular"}:
+            raise ProtocolFault("thread/resume approvalPolicy is invalid")
+        granular = value["granular"]
+        if not isinstance(granular, Mapping):
+            raise ProtocolFault("thread/resume granular policy is invalid")
+        required = frozenset({"mcp_elicitations", "rules", "sandbox_approval"})
+        optional = frozenset({"request_permissions", "skill_approval"})
+        cls._exact_result_keys(
+            granular,
+            required=required,
+            optional=optional,
+            name="thread/resume granular policy",
+        )
+        if any(not isinstance(granular[key], bool) for key in granular):
+            raise ProtocolFault("thread/resume granular policy is invalid")
+
+    @classmethod
+    def _validate_sandbox(cls, value: object) -> None:
+        if not isinstance(value, Mapping):
+            raise ProtocolFault("thread/resume sandbox is invalid")
+        sandbox_type = value.get("type")
+        shapes = {
+            "dangerFullAccess": frozenset(),
+            "readOnly": frozenset({"networkAccess"}),
+            "externalSandbox": frozenset({"networkAccess"}),
+            "workspaceWrite": frozenset(
+                {
+                    "excludeSlashTmp",
+                    "excludeTmpdirEnvVar",
+                    "networkAccess",
+                    "writableRoots",
+                }
+            ),
+        }
+        if not isinstance(sandbox_type, str) or sandbox_type not in shapes:
+            raise ProtocolFault("thread/resume sandbox is invalid")
+        cls._exact_result_keys(
+            value,
+            required=frozenset({"type"}),
+            optional=shapes[sandbox_type],
+            name="thread/resume sandbox",
+        )
+        if sandbox_type == "externalSandbox":
+            access = value.get("networkAccess", "restricted")
+            if not isinstance(access, str) or access not in {"restricted", "enabled"}:
+                raise ProtocolFault("thread/resume sandbox network access is invalid")
+        else:
+            for key in ("excludeSlashTmp", "excludeTmpdirEnvVar", "networkAccess"):
+                if key in value and not isinstance(value[key], bool):
+                    raise ProtocolFault(f"thread/resume sandbox {key} is invalid")
+        if "writableRoots" in value:
+            roots = value["writableRoots"]
+            if not isinstance(roots, list) or not all(
+                isinstance(root, str) for root in roots
+            ):
+                raise ProtocolFault("thread/resume writableRoots is invalid")
+
+    @classmethod
+    def _validate_items_result(cls, result: Mapping[str, Any]) -> None:
+        cls._exact_result_keys(
+            result,
+            required=frozenset({"data"}),
+            optional=frozenset({"nextCursor", "backwardsCursor"}),
+            name="item page",
+        )
+        data = result["data"]
+        if not isinstance(data, list):
+            raise ProtocolFault("item page data must be a list")
+        for raw_entry in data:
+            if not isinstance(raw_entry, Mapping):
+                raise ProtocolFault("item page entry must be an object")
+            cls._exact_result_keys(
+                raw_entry,
+                required=frozenset({"turnId", "item"}),
+                name="item page entry",
+            )
+            cls._schema_string(raw_entry["turnId"], name="item page turnId")
+            decode_thread_item(raw_entry["item"])
         for cursor_key in ("nextCursor", "backwardsCursor"):
-            cursor = result[cursor_key]
-            if cursor is not None and not isinstance(cursor, str):
-                raise self._pause(
-                    ProtocolFault("item page cursor has an invalid shape")
-                )
+            if cursor_key in result:
+                cls._nullable_string(result[cursor_key], name=f"item page {cursor_key}")
+
+    @classmethod
+    def _validate_turn_start_result(cls, result: Mapping[str, Any]) -> None:
+        cls._exact_result_keys(
+            result, required=frozenset({"turn"}), name="turn/start result"
+        )
+        decode_turn(result["turn"])
+
+    @classmethod
+    def _validate_turn_steer_result(
+        cls, result: Mapping[str, Any], expected_turn_id: str | None
+    ) -> None:
+        cls._exact_result_keys(
+            result, required=frozenset({"turnId"}), name="turn/steer result"
+        )
+        turn_id = cls._schema_string(result["turnId"], name="turn/steer turnId")
+        if expected_turn_id is None or turn_id != expected_turn_id:
+            raise ProtocolFault("turn/steer response identity mismatch")
