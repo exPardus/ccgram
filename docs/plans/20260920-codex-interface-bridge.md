@@ -165,17 +165,18 @@ Run: `uv run pytest -q tests/ccgram/interface_bridge/test_binding.py`
 ```python
 def test_disabling_retired_mirror_preserves_serialized_route_but_removes_routing() -> None:
     router = router_with_legacy_route(window_id="@3")
+    before = router.to_dict()
     store.disable_legacy_routes(router, source_window_id="@3", reason="direct-cutover")
     assert router.get_window_for_thread(USER, TOPIC, CHAT) is None
-    assert serialized_legacy_entry(router)["disabled"] is True
-    assert serialized_legacy_entry(router)["window_id"] == "@3"
+    assert router.to_dict() == before
+    assert store.legacy_route_is_disabled(USER, TOPIC, CHAT, "@3")
 
 def test_two_active_producers_for_destination_fail_closed() -> None:
     with pytest.raises(BindingConflict):
         store.assert_single_producer(PRIVATE_TOPIC, producers=["@3", THREAD_ID])
 ```
 
-- [ ] **Step 6: Run the route tests and verify RED, then add additive dormant metadata and route guards without changing existing state keys**
+- [ ] **Step 6: Run the route tests and verify RED, then add the private-store dormant overlay and route predicate without changing any `ThreadRouter` serialized key or value**
 
 Run: `uv run pytest -q tests/ccgram/test_thread_router.py tests/ccgram/interface_bridge/test_binding.py`
 
