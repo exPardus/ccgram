@@ -108,6 +108,31 @@ def test_delivery_ack_is_per_part_and_does_not_imply_consumption(tmp_path) -> No
     assert ledger.source(SOURCE_1).consumption == "acknowledged"
 
 
+def test_delivery_receipt_is_unique_and_bound_to_one_source_part(tmp_path) -> None:
+    ledger = _ledger(tmp_path)
+    for source, count in ((SOURCE_1, 2), (SOURCE_2, 1)):
+        ledger.accept(
+            source,
+            keyed_hash=("a" if source == SOURCE_1 else "b") * 64,
+            phase="commentary",
+            renderer_version=1,
+            completed_at_ms=10,
+            part_count=count,
+        )
+        ledger.mark_queued(source)
+
+    ledger.mark_part_delivered(SOURCE_1, 0, delivery_id="same-receipt")
+    ledger.mark_part_delivered(SOURCE_1, 0, delivery_id="same-receipt")
+
+    with pytest.raises(LedgerConflict):
+        ledger.mark_part_delivered(SOURCE_1, 1, delivery_id="same-receipt")
+    with pytest.raises(LedgerConflict):
+        ledger.mark_part_delivered(SOURCE_2, 0, delivery_id="same-receipt")
+
+    assert ledger.source(SOURCE_1).delivery == "queued"
+    assert ledger.source(SOURCE_2).delivery == "queued"
+
+
 def test_invalid_delivery_transition_fails_closed(tmp_path) -> None:
     ledger = _ledger(tmp_path)
     ledger.accept(

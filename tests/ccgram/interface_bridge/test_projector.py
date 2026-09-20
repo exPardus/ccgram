@@ -255,6 +255,25 @@ def test_markdown_is_escaped_and_long_text_splits_deterministically(tmp_path) ->
     assert "\\*bold\\*" in "".join(projected.parts)
 
 
+@pytest.mark.parametrize(
+    ("text", "expected_bodies"),
+    [
+        ("xxxxxxx*tail", ("xxxxxxx", "\\*tail")),
+        ("xxxxxxx\\tail", ("xxxxxxx", "\\\\tail")),
+    ],
+)
+def test_markdown_escape_pair_is_never_split_between_parts(
+    text, expected_bodies, tmp_path
+) -> None:
+    pipeline, _ledger, _router, _projector = _pipeline(tmp_path, max_chars=80)
+    projected = pipeline.project(_completed(_agent(text)))
+
+    assert projected is not ProjectionDrop
+    bodies = tuple(part.split("\n\n", 1)[1] for part in projected.parts)
+    assert bodies == expected_bodies
+    assert all(not body.endswith("\\") for body in bodies)
+
+
 def test_delivery_ack_uses_ledger_and_never_marks_consumption(tmp_path) -> None:
     pipeline, ledger, _router, _projector = _pipeline(tmp_path)
     projected = pipeline.project(_completed(_agent("hello")))

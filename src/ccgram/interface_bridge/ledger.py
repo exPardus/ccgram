@@ -18,7 +18,7 @@ from typing import Any, Literal, cast
 from .protocol import ItemId, MessagePhase, ThreadId, TurnId
 
 
-_STATE_VERSION = 1
+_STATE_VERSION = 2
 _PRIVATE_FILE_MODE = 0o600
 _MIN_HMAC_KEY_BYTES = 32
 _HEX_DIGEST_LENGTH = 64
@@ -76,6 +76,12 @@ class AcceptResult:
 
 
 @dataclass(frozen=True, slots=True)
+class _DeliveryReceipt:
+    identity_token: str
+    binding_token: str
+
+
+@dataclass(frozen=True, slots=True)
 class _Entry:
     source_token: str
     keyed_hash: str
@@ -83,7 +89,7 @@ class _Entry:
     phase: MessagePhase
     renderer_version: int
     completed_at_ms: int
-    part_tokens: tuple[str | None, ...]
+    part_tokens: tuple[_DeliveryReceipt | None, ...]
     delivery: DeliveryState = "accepted"
 
 
@@ -247,7 +253,16 @@ class BridgeLedger:
             raise ValueError("part index must be an integer")
         if not isinstance(delivery_id, str) or not delivery_id:
             raise ValueError("delivery id must be a nonempty string")
-        delivery_token = self._token(b"ccgram-interface-delivery-v1\0", delivery_id)
+        identity_token = self._token(
+            b"ccgram-interface-delivery-identity-v1\0", delivery_id
+        )
+        binding_token = self._token(
+            b"ccgram-interface-delivery-binding-v1\0",
+            token,
+            str(part_index),
+            delivery_id,
+        )
+        receipt = _DeliveryReceipt(identity_token, binding_token)
         with self._locked():
             state = self._load_unlocked()
             entry = _required_entry(state, token)
@@ -255,17 +270,28 @@ class BridgeLedger:
                 raise LedgerTransitionError("source has not entered the delivery queue")
             if not 0 <= part_index < len(entry.part_tokens):
                 raise LedgerTransitionError("delivery part index is out of range")
+            existing_location = _receipt_location(state, identity_token)
+            if existing_location is not None:
+                existing_source, existing_index, existing_receipt = existing_location
+                if existing_source != token or existing_index != part_index:
+                    raise LedgerConflict(
+                        "delivery receipt is already bound to another source part"
+                    )
+                if not hmac.compare_digest(
+                    existing_receipt.binding_token, binding_token
+                ):
+                    raise LedgerConflict("delivery receipt binding conflicts")
+                return _public_record(entry, state.consumption_watermark)
             current = entry.part_tokens[part_index]
-            if current is not None and not hmac.compare_digest(current, delivery_token):
+            if current is not None:
                 raise LedgerConflict("delivery part conflicts with durable receipt")
-            if current is None:
-                parts = list(entry.part_tokens)
-                parts[part_index] = delivery_token
-                part_tokens = tuple(parts)
-                delivery: DeliveryState = "delivered" if all(part_tokens) else "queued"
-                entry = replace(entry, part_tokens=part_tokens, delivery=delivery)
-                state = _replace_entry(state, entry)
-                self._write_unlocked(state)
+            parts = list(entry.part_tokens)
+            parts[part_index] = receipt
+            part_tokens = tuple(parts)
+            delivery: DeliveryState = "delivered" if all(part_tokens) else "queued"
+            entry = replace(entry, part_tokens=part_tokens, delivery=delivery)
+            state = _replace_entry(state, entry)
+            self._write_unlocked(state)
             return _public_record(entry, state.consumption_watermark)
 
     def acknowledge_through(self, sequence: int) -> None:
@@ -426,6 +452,18 @@ def _replace_entry(state: _State, replacement: _Entry) -> _State:
     )
 
 
+def _receipt_location(
+    state: _State, identity_token: str
+) -> tuple[str, int, _DeliveryReceipt] | None:
+    for entry in state.entries:
+        for index, receipt in enumerate(entry.part_tokens):
+            if receipt is not None and hmac.compare_digest(
+                receipt.identity_token, identity_token
+            ):
+                return entry.source_token, index, receipt
+    return None
+
+
 def _public_record(entry: _Entry, watermark: int) -> SourceRecord:
     return SourceRecord(
         sequence=entry.sequence,
@@ -452,7 +490,15 @@ def _encode_state(state: _State) -> dict[str, Any]:
                 "phase": entry.phase,
                 "renderer_version": entry.renderer_version,
                 "completed_at_ms": entry.completed_at_ms,
-                "part_tokens": list(entry.part_tokens),
+                "part_tokens": [
+                    None
+                    if receipt is None
+                    else {
+                        "identity_token": receipt.identity_token,
+                        "binding_token": receipt.binding_token,
+                    }
+                    for receipt in entry.part_tokens
+                ],
                 "delivery": entry.delivery,
             }
             for entry in state.entries
@@ -503,8 +549,7 @@ def _decode_entry(raw: object) -> _Entry:
     parts = raw["part_tokens"]
     if not isinstance(parts, list) or not parts:
         raise LedgerStateError("projection ledger parts are invalid")
-    if any(value is not None and not _valid_digest(value) for value in parts):
-        raise LedgerStateError("projection ledger delivery receipt is invalid")
+    receipts = tuple(_decode_receipt(value) for value in parts)
     entry = _Entry(
         source_token=cast(str, raw["source_token"]),
         keyed_hash=cast(str, raw["keyed_hash"]),
@@ -512,7 +557,7 @@ def _decode_entry(raw: object) -> _Entry:
         phase=cast(MessagePhase, phase),
         renderer_version=_state_integer(raw["renderer_version"], minimum=1),
         completed_at_ms=_state_integer(raw["completed_at_ms"], minimum=0),
-        part_tokens=tuple(cast(str | None, value) for value in parts),
+        part_tokens=receipts,
         delivery=cast(DeliveryState, delivery),
     )
     expected = "delivered" if all(entry.part_tokens) else entry.delivery
@@ -523,6 +568,21 @@ def _decode_entry(raw: object) -> _Entry:
     ):
         raise LedgerStateError("projection ledger delivery relationship is invalid")
     return entry
+
+
+def _decode_receipt(raw: object) -> _DeliveryReceipt | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping) or set(raw) != {
+        "identity_token",
+        "binding_token",
+    }:
+        raise LedgerStateError("projection ledger delivery receipt is invalid")
+    identity_token = raw["identity_token"]
+    binding_token = raw["binding_token"]
+    if not _valid_digest(identity_token) or not _valid_digest(binding_token):
+        raise LedgerStateError("projection ledger delivery receipt is invalid")
+    return _DeliveryReceipt(cast(str, identity_token), cast(str, binding_token))
 
 
 def _state_integer(raw: object, *, minimum: int) -> int:
@@ -541,6 +601,16 @@ def _validate_state(
         raise LedgerStateError("projection ledger next sequence is invalid")
     if len({entry.source_token for entry in entries}) != len(entries):
         raise LedgerStateError("projection ledger contains duplicate sources")
+    receipts = tuple(
+        receipt
+        for entry in entries
+        for receipt in entry.part_tokens
+        if receipt is not None
+    )
+    if len({receipt.identity_token for receipt in receipts}) != len(receipts):
+        raise LedgerStateError("projection ledger contains reused delivery receipts")
+    if len({receipt.binding_token for receipt in receipts}) != len(receipts):
+        raise LedgerStateError("projection ledger contains duplicate receipt bindings")
     if watermark >= next_sequence:
         raise LedgerStateError("projection ledger consumption watermark is invalid")
     if any(

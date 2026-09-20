@@ -307,6 +307,10 @@ def _split_text(text: str, capacity: int) -> tuple[str, ...]:
         )
         if boundary <= 0:
             boundary = capacity
+        while boundary > 0 and _has_odd_backslash_run(text=remaining, end=boundary):
+            boundary -= 1
+        if boundary == 0:
+            raise ProjectionError("projection cannot split a Markdown escape safely")
         parts.append(remaining[:boundary])
         remaining = remaining[boundary:]
         if remaining.startswith(" "):
@@ -315,6 +319,13 @@ def _split_text(text: str, capacity: int) -> tuple[str, ...]:
     if len(parts) >= 10**_MAX_PART_DIGITS:
         raise ProjectionError("projection has too many parts")
     return tuple(parts)
+
+
+def _has_odd_backslash_run(*, text: str, end: int) -> bool:
+    start = end
+    while start > 0 and text[start - 1] == "\\":
+        start -= 1
+    return (end - start) % 2 == 1
 
 
 def _render_part(
