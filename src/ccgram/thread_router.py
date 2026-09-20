@@ -716,15 +716,19 @@ class ThreadRouter:
             for uid, _, _, bound_window_id in self.iter_thread_bindings_with_chat()
         )
 
-    def iter_thread_bindings_with_chat(
+    def iter_route_preimages_with_chat(
         self,
     ) -> Iterator[tuple[int, int | None, int, str]]:
-        """Iterate bindings with chat identity when available."""
+        """Iterate raw persisted route preimages, including dormant routes.
+
+        Routing and reconciliation code must use
+        :meth:`iter_thread_bindings_with_chat`.  This raw view exists only so
+        the private bridge store can retire every historical producer in the
+        same transaction that creates a direct binding.
+        """
         for user_id, bindings in self.thread_bindings.items():
             for thread_id, window_id in bindings.items():
                 chat_id = self.group_chat_ids.get(f"{user_id}:{thread_id}")
-                if self._disabled(user_id, chat_id, thread_id, window_id):
-                    continue
                 yield (
                     user_id,
                     chat_id,
@@ -736,6 +740,18 @@ class ThreadRouter:
             chat_id,
             thread_id,
         ), window_id in self.chat_thread_bindings.items():
+            yield user_id, chat_id, thread_id, window_id
+
+    def iter_thread_bindings_with_chat(
+        self,
+    ) -> Iterator[tuple[int, int | None, int, str]]:
+        """Iterate active bindings with chat identity when available."""
+        for (
+            user_id,
+            chat_id,
+            thread_id,
+            window_id,
+        ) in self.iter_route_preimages_with_chat():
             if self._disabled(user_id, chat_id, thread_id, window_id):
                 continue
             yield user_id, chat_id, thread_id, window_id

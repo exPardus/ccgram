@@ -92,7 +92,15 @@ class PendingBindingCode:
     digest: str
     issued_at: datetime
     expires_at: datetime
-    spent_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _RedeemedBindingCode:
+    thread_id: ThreadId
+    digest: str
+    issued_at: datetime
+    expires_at: datetime
+    redeemed_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +123,7 @@ class _AuditRecord:
 class _State:
     pending_code: PendingBindingCode | None = None
     active_binding: InterfaceBinding | None = None
+    redeemed_code: _RedeemedBindingCode | None = None
     disabled_routes: tuple[DisabledLegacyRoute, ...] = ()
     audit: tuple[_AuditRecord, ...] = ()
 
@@ -188,15 +197,17 @@ class BindingStore:
     def issue_code(self, thread_id: ThreadId, now: datetime) -> str:
         issued_at = _validated_time(now)
         validated_thread_id = _validated_thread_id(thread_id)
-        code = secrets.token_urlsafe(32)
-        pending = PendingBindingCode(
-            thread_id=validated_thread_id,
-            digest=self._digest(code),
-            issued_at=issued_at,
-            expires_at=issued_at + _CODE_LIFETIME,
-        )
         with self._locked():
             state = self._load_unlocked()
+            if state.active_binding is not None:
+                raise BindingRejected("an active binding already exists")
+            code = secrets.token_urlsafe(32)
+            pending = PendingBindingCode(
+                thread_id=validated_thread_id,
+                digest=self._digest(code),
+                issued_at=issued_at,
+                expires_at=issued_at + _CODE_LIFETIME,
+            )
             state = replace(
                 state,
                 pending_code=pending,
@@ -206,21 +217,39 @@ class BindingStore:
         return code
 
     def redeem_code(
-        self, code: str, candidate: BindingCandidate, now: datetime
+        self,
+        code: str,
+        candidate: BindingCandidate,
+        *,
+        router: ThreadRouter,
+        source_window_id: str,
+        reason: str,
+        producers: Iterable[str],
+        now: datetime,
     ) -> InterfaceBinding:
+        """Bind and quiesce the retired mirror in one locked state transaction."""
         redeemed_at = _validated_time(now)
         _validate_candidate(candidate)
+        if not isinstance(code, str) or not code:
+            raise BindingRejected("binding code is invalid")
+        if not isinstance(source_window_id, str) or not source_window_id:
+            raise ValueError("source window id must be nonempty")
+        validated_reason = _validated_reason(reason)
+        supplied_producers = _validated_producers(producers)
         supplied_digest = self._digest(code)
+        wanted_window = source_window_id.casefold()
         with self._locked():
             state = self._load_unlocked()
+            if state.active_binding is not None:
+                raise BindingRejected("binding code is unavailable")
             pending = state.pending_code
             if pending is None:
                 raise BindingRejected("binding code is unavailable")
             matches = hmac.compare_digest(supplied_digest, pending.digest)
             if not matches:
                 raise BindingRejected("binding code is invalid")
-            if pending.spent_at is not None:
-                raise BindingRejected("binding code is unavailable")
+            if redeemed_at < pending.issued_at:
+                raise BindingRejected("binding code is not yet valid")
             if redeemed_at >= pending.expires_at:
                 raise BindingRejected("binding code is expired")
 
@@ -229,13 +258,35 @@ class BindingStore:
                 destination=candidate.destination,
                 bound_at=redeemed_at,
             )
-            state = replace(
-                state,
-                pending_code=replace(pending, spent_at=redeemed_at),
-                active_binding=binding,
-                audit=_append_audit(state.audit, "code_redeemed", redeemed_at),
+            additions = _plan_atomic_cutover(
+                router=router,
+                destination=candidate.destination,
+                source_window_id=wanted_window,
+                direct_thread_id=pending.thread_id,
+                additional_producers=supplied_producers,
+                known_routes=state.disabled_routes,
+                reason=validated_reason,
+                disabled_at=redeemed_at,
             )
-            self._write_unlocked(state)
+            audit = _append_audit(state.audit, "code_redeemed", redeemed_at)
+            if additions:
+                audit = _append_audit(audit, "legacy_routes_disabled", redeemed_at)
+            new_state = replace(
+                state,
+                pending_code=None,
+                active_binding=binding,
+                redeemed_code=_RedeemedBindingCode(
+                    thread_id=pending.thread_id,
+                    digest=pending.digest,
+                    issued_at=pending.issued_at,
+                    expires_at=pending.expires_at,
+                    redeemed_at=redeemed_at,
+                ),
+                disabled_routes=(*state.disabled_routes, *additions),
+                audit=audit,
+            )
+            self._write_unlocked(new_state)
+            self._install_route_predicate_unlocked(router, new_state)
             return binding
 
     def active_binding(self) -> InterfaceBinding | None:
@@ -282,7 +333,7 @@ class BindingStore:
         candidates = tuple(
             (user_id, chat_id, topic_id, window_id)
             for user_id, chat_id, topic_id, window_id in (
-                router.iter_thread_bindings_with_chat()
+                router.iter_route_preimages_with_chat()
             )
             if window_id.casefold() == wanted_window
         )
@@ -316,9 +367,11 @@ class BindingStore:
     def install_route_predicate(self, router: ThreadRouter) -> None:
         """Feed a private overlay snapshot into the router's narrow seam."""
         with self._locked():
-            disabled = frozenset(
-                _route_key(route) for route in self._load_unlocked().disabled_routes
-            )
+            self._install_route_predicate_unlocked(router, self._load_unlocked())
+
+    @staticmethod
+    def _install_route_predicate_unlocked(router: ThreadRouter, state: _State) -> None:
+        disabled = frozenset(_route_key(route) for route in state.disabled_routes)
 
         def route_is_disabled(
             user_id: int,
@@ -424,6 +477,18 @@ def _validated_reason(value: str) -> str:
     return value
 
 
+def _validated_producers(values: Iterable[str]) -> set[str]:
+    if isinstance(values, (str, bytes)):
+        raise BindingConflict("producer identities are invalid")
+    try:
+        producers = set(values)
+    except TypeError as exc:
+        raise BindingConflict("producer identities are invalid") from exc
+    if any(not isinstance(value, str) or not value for value in producers):
+        raise BindingConflict("producer identities are invalid")
+    return producers
+
+
 def _route_key(
     route: DisabledLegacyRoute,
 ) -> tuple[int, int | None, int, str]:
@@ -432,6 +497,54 @@ def _route_key(
         route.chat_id,
         route.topic_id,
         route.window_id.casefold(),
+    )
+
+
+def _plan_atomic_cutover(
+    *,
+    router: ThreadRouter,
+    destination: InterfaceDestination,
+    source_window_id: str,
+    direct_thread_id: ThreadId,
+    additional_producers: set[str],
+    known_routes: tuple[DisabledLegacyRoute, ...],
+    reason: str,
+    disabled_at: datetime,
+) -> tuple[DisabledLegacyRoute, ...]:
+    preimages = tuple(router.iter_route_preimages_with_chat())
+    retiring = tuple(
+        route for route in preimages if route[3].casefold() == source_window_id
+    )
+    destination_key = (destination.chat_id, destination.topic_id)
+    if not retiring or not any(route[1:3] == destination_key for route in retiring):
+        raise BindingConflict("destination is not owned by the retired source producer")
+
+    remaining_destination_producers = {
+        window_id
+        for _user_id, chat_id, topic_id, window_id in (
+            router.iter_thread_bindings_with_chat()
+        )
+        if (chat_id, topic_id) == destination_key
+        and window_id.casefold() != source_window_id
+    }
+    post_cutover_producers = (
+        remaining_destination_producers | additional_producers | {str(direct_thread_id)}
+    )
+    if post_cutover_producers != {str(direct_thread_id)}:
+        raise BindingConflict("destination would have more than one active producer")
+
+    known = {_route_key(route) for route in known_routes}
+    return tuple(
+        DisabledLegacyRoute(
+            user_id=user_id,
+            chat_id=chat_id,
+            topic_id=topic_id,
+            window_id=window_id,
+            reason=reason,
+            disabled_at=disabled_at,
+        )
+        for user_id, chat_id, topic_id, window_id in retiring
+        if (user_id, chat_id, topic_id, window_id.casefold()) not in known
     )
 
 
@@ -536,6 +649,7 @@ def _decode_destination(raw: Any) -> InterfaceDestination:
 def _encode_state(state: _State) -> dict[str, Any]:
     pending = state.pending_code
     binding = state.active_binding
+    redeemed = state.redeemed_code
     return {
         "version": _STATE_VERSION,
         "pending_code": None
@@ -545,7 +659,6 @@ def _encode_state(state: _State) -> dict[str, Any]:
             "digest": pending.digest,
             "issued_at": _iso(pending.issued_at),
             "expires_at": _iso(pending.expires_at),
-            "spent_at": None if pending.spent_at is None else _iso(pending.spent_at),
         },
         "active_binding": None
         if binding is None
@@ -553,6 +666,15 @@ def _encode_state(state: _State) -> dict[str, Any]:
             "thread_id": binding.thread_id,
             "destination": _encode_destination(binding.destination),
             "bound_at": _iso(binding.bound_at),
+        },
+        "redeemed_code": None
+        if redeemed is None
+        else {
+            "thread_id": redeemed.thread_id,
+            "digest": redeemed.digest,
+            "issued_at": _iso(redeemed.issued_at),
+            "expires_at": _iso(redeemed.expires_at),
+            "redeemed_at": _iso(redeemed.redeemed_at),
         },
         "disabled_routes": [
             {
@@ -576,6 +698,7 @@ def _decode_state(raw: Any) -> _State:
         "version",
         "pending_code",
         "active_binding",
+        "redeemed_code",
         "disabled_routes",
         "audit",
     }
@@ -585,12 +708,14 @@ def _decode_state(raw: Any) -> _State:
         raise BindingStateError("binding state version is unsupported")
     pending = _decode_pending_code(raw["pending_code"])
     binding = _decode_active_binding(raw["active_binding"])
+    redeemed = _decode_redeemed_code(raw["redeemed_code"])
     disabled_routes = _decode_disabled_routes(raw["disabled_routes"])
     audit = _decode_audit_records(raw["audit"])
-    _validate_state_relationships(pending, binding, disabled_routes)
+    _validate_state_relationships(pending, binding, redeemed, disabled_routes)
     return _State(
         pending_code=pending,
         active_binding=binding,
+        redeemed_code=redeemed,
         disabled_routes=disabled_routes,
         audit=audit,
     )
@@ -604,7 +729,6 @@ def _decode_pending_code(raw: Any) -> PendingBindingCode | None:
         "digest",
         "issued_at",
         "expires_at",
-        "spent_at",
     }:
         raise BindingStateError("binding state is corrupt")
     digest = raw["digest"]
@@ -619,15 +743,43 @@ def _decode_pending_code(raw: Any) -> PendingBindingCode | None:
         digest=digest,
         issued_at=_parse_time(raw["issued_at"]),
         expires_at=_parse_time(raw["expires_at"]),
-        spent_at=None if raw["spent_at"] is None else _parse_time(raw["spent_at"]),
     )
     if pending.expires_at != pending.issued_at + _CODE_LIFETIME:
         raise BindingStateError("binding state is corrupt")
-    if pending.spent_at is not None and not (
-        pending.issued_at <= pending.spent_at <= pending.expires_at
+    return pending
+
+
+def _decode_redeemed_code(raw: Any) -> _RedeemedBindingCode | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {
+        "thread_id",
+        "digest",
+        "issued_at",
+        "expires_at",
+        "redeemed_at",
+    }:
+        raise BindingStateError("binding state is corrupt")
+    digest = raw["digest"]
+    if not isinstance(digest, str) or len(digest) != hashlib.sha256().digest_size * 2:
+        raise BindingStateError("binding state is corrupt")
+    try:
+        bytes.fromhex(digest)
+    except ValueError as exc:
+        raise BindingStateError("binding state is corrupt") from exc
+    redeemed = _RedeemedBindingCode(
+        thread_id=_validated_thread_id(raw["thread_id"]),
+        digest=digest,
+        issued_at=_parse_time(raw["issued_at"]),
+        expires_at=_parse_time(raw["expires_at"]),
+        redeemed_at=_parse_time(raw["redeemed_at"]),
+    )
+    if (
+        redeemed.expires_at != redeemed.issued_at + _CODE_LIFETIME
+        or not redeemed.issued_at <= redeemed.redeemed_at < redeemed.expires_at
     ):
         raise BindingStateError("binding state is corrupt")
-    return pending
+    return redeemed
 
 
 def _decode_active_binding(raw: Any) -> InterfaceBinding | None:
@@ -661,16 +813,20 @@ def _decode_audit_records(raw: Any) -> tuple[_AuditRecord, ...]:
 def _validate_state_relationships(
     pending: PendingBindingCode | None,
     binding: InterfaceBinding | None,
+    redeemed: _RedeemedBindingCode | None,
     disabled_routes: tuple[DisabledLegacyRoute, ...],
 ) -> None:
-    if binding is None:
-        if pending is not None and pending.spent_at is not None:
-            raise BindingStateError("binding state is corrupt")
-    elif (
-        pending is None
-        or pending.spent_at is None
-        or binding.thread_id != pending.thread_id
-        or binding.bound_at != pending.spent_at
+    if pending is not None and (binding is not None or redeemed is not None):
+        raise BindingStateError("binding state is corrupt")
+    if (binding is None) != (redeemed is None):
+        raise BindingStateError("binding state is corrupt")
+    if (
+        binding is not None
+        and redeemed is not None
+        and (
+            binding.thread_id != redeemed.thread_id
+            or binding.bound_at != redeemed.redeemed_at
+        )
     ):
         raise BindingStateError("binding state is corrupt")
     route_keys = [_route_key(route) for route in disabled_routes]
