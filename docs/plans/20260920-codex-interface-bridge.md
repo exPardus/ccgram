@@ -340,11 +340,17 @@ git commit -m "feat: add durable Interface ingress state machine"
 - Modify: `src/ccgram/cli.py`
 - Modify: `src/ccgram/bootstrap.py`
 - Modify: `src/ccgram/handlers/registry.py`
+- Modify: `src/ccgram/handlers/callback_registry.py`
+- Modify: `src/ccgram/handlers/callback_data.py`
 - Modify: `src/ccgram/handlers/text/text_handler.py`
+- Modify: `src/ccgram/handlers/messaging_pipeline/message_task.py`
+- Modify: `src/ccgram/handlers/messaging_pipeline/message_queue.py`
+- Modify: `src/ccgram/handlers/topics/topic_lifecycle.py`
 - Modify: `tests/ccgram/test_config.py`
 - Modify: `tests/ccgram/test_cli.py`
 - Modify: `tests/ccgram/test_bootstrap.py`
 - Modify: `tests/ccgram/handlers/test_registry.py`
+- Modify: `tests/ccgram/handlers/messaging_pipeline/test_message_queue.py`
 
 **Interfaces:**
 - Produces optional config fields `interface_bridge_enabled`, `interface_bridge_socket`, `interface_bridge_state_path`, `interface_bridge_schema_hash`, and `interface_bridge_proxy_argv`.
@@ -365,12 +371,16 @@ Run: `uv run pytest -q tests/ccgram/test_config.py tests/ccgram/test_cli.py`
 
 - [ ] **Step 6: Write failing handler tests for `/bind-interface`, direct-topic text interception before window routing, acknowledgement callbacks, and legacy-topic non-regression**
 
-- [ ] **Step 7: Implement handler registration and interception using existing auth and `TelegramClient`; use the existing queue for outbound parts and settle ledger receipts from real send outcomes**
+- [ ] **Step 7: Write failing queue and topic-lifecycle tests for a typed direct target that bypasses window ghost/stale checks, never merges with a window task, and never reaches multiplexer cleanup or router metadata**
 
-- [ ] **Step 8: Run Task 6 tests and commit**
+- [ ] **Step 8: Implement handler registration and interception using existing auth and `TelegramClient`; add a closed `target_kind` discriminator to content tasks, gate every window-only queue check on it, and settle ledger receipts from real send outcomes**
+
+Direct callbacks must be registered before legacy callback routing can attach router metadata. The direct target may use a stable opaque queue key only when `target_kind` prevents that key from reaching the multiplexer, window store, liveness, screenshot, polling, toolbar, or recovery code.
+
+- [ ] **Step 9: Run Task 6 tests and commit**
 
 ```bash
-uv run pytest -q tests/ccgram/test_config.py tests/ccgram/test_cli.py tests/ccgram/test_bootstrap.py tests/ccgram/handlers/test_registry.py tests/ccgram/handlers/test_interface_bridge.py tests/ccgram/interface_bridge/test_runtime.py
+uv run pytest -q tests/ccgram/test_config.py tests/ccgram/test_cli.py tests/ccgram/test_bootstrap.py tests/ccgram/handlers/test_registry.py tests/ccgram/handlers/test_interface_bridge.py tests/ccgram/handlers/messaging_pipeline/test_message_queue.py tests/ccgram/interface_bridge/test_runtime.py
 git add src/ccgram tests/ccgram
 git commit -m "feat: wire the opt-in Interface bridge runtime"
 ```
