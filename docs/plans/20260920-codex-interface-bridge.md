@@ -24,6 +24,15 @@
 - Cutover support must preserve and disable retired tmux mirror routes reversibly, with no deletion and no automatic re-enable on rollback.
 - Production binding remains impossible until an attended one-time code is redeemed in the intended private topic.
 
+## Pinned Codex 0.155.1 Protocol Facts
+
+- The wire is newline-delimited request/response/notification objects and omits a `jsonrpc` member. Requests are `{id, method, params}`; responses are `{id, result}` or `{id, error}`.
+- `initialize` requires `clientInfo.name` and `clientInfo.version`; after its response the client sends a bare `{"method":"initialized"}` notification.
+- `thread/resume` with `threadId` and `excludeTurns: true` establishes this connection's thread event delivery and returns an optional `itemsBackwardsCursor`. There is no generic subscribe request, event sequence, or notification replay cursor.
+- `thread/items/list` returns `data: [{turnId, item}]` and optional opaque `nextCursor`/`backwardsCursor`; the bridge owns overlap/gap detection.
+- Stable generated-schema manifest SHA-256: `0e8d8c9d679fee54544f595d779e37156ad413e3f253404412a9752cdec6e44a` (312 files). Stable v2 bundle SHA-256: `f0402dc8ce8d278108f1e68e9d46ec7e59ddd9d153f5e70668d84d56f258dda3`.
+- Text input is `{"type":"text","text":"...","text_elements":[]}`. No experimental protocol feature is required.
+
 ## Review Focus
 
 - A response or notification for a sibling/child thread must never pass because its `sessionId`, cwd, or title matches.
