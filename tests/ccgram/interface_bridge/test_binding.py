@@ -409,6 +409,59 @@ def test_router_producer_in_same_chat_topic_aborts_atomic_redemption(tmp_path) -
     assert router.get_window_for_thread(202, 303, 101) == "@4"
 
 
+def test_sole_implicit_private_route_redeems_and_retires_atomically(tmp_path) -> None:
+    path = tmp_path / "bridge.json"
+    store = BindingStore.create(path, key=b"k" * 32)
+    router = ThreadRouter(
+        schedule_save=lambda: None,
+        has_window_state=lambda _window_id: False,
+    )
+    router.bind_thread(101, 303, "@3")
+    router_before = router.to_dict()
+    code = store.issue_code(THREAD_ID, now=NOW)
+
+    binding = _redeem(
+        store,
+        code,
+        router=router,
+        now=NOW + timedelta(minutes=1),
+    )
+
+    assert binding.destination == PRIVATE_TOPIC
+    assert router.to_dict() == router_before
+    assert router.get_window_for_chat_thread(101, 303) is None
+    assert store.legacy_route_is_disabled(101, 303, None, "@3")
+
+
+def test_scoped_source_and_implicit_duplicate_refuse_without_mutation(tmp_path) -> None:
+    path = tmp_path / "bridge.json"
+    store = BindingStore.create(path, key=b"k" * 32)
+    router = ThreadRouter(
+        schedule_save=lambda: None,
+        has_window_state=lambda _window_id: False,
+    )
+    router.bind_thread(101, 303, "@4")
+    router.bind_thread(101, 303, "@3", chat_id=101)
+    router_before = router.to_dict()
+    code = store.issue_code(THREAD_ID, now=NOW)
+    state_before = path.read_bytes()
+
+    with pytest.raises(BindingConflict, match="producer"):
+        _redeem(
+            store,
+            code,
+            router=router,
+            now=NOW + timedelta(minutes=1),
+        )
+
+    assert path.read_bytes() == state_before
+    assert router.to_dict() == router_before
+    assert set(router.iter_route_preimages_with_chat()) == {
+        (101, None, 303, "@4"),
+        (101, 101, 303, "@3"),
+    }
+
+
 def test_decoder_rejects_pending_and_active_state_together(tmp_path) -> None:
     path = tmp_path / "bridge.json"
     pending_store = BindingStore.create(path, key=b"k" * 32)

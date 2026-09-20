@@ -516,15 +516,17 @@ def _plan_atomic_cutover(
         route for route in preimages if route[3].casefold() == source_window_id
     )
     destination_key = (destination.chat_id, destination.topic_id)
-    if not retiring or not any(route[1:3] == destination_key for route in retiring):
+    if not retiring or not any(
+        _effective_route_destination(route) == destination_key for route in retiring
+    ):
         raise BindingConflict("destination is not owned by the retired source producer")
 
     remaining_destination_producers = {
         window_id
-        for _user_id, chat_id, topic_id, window_id in (
+        for user_id, chat_id, topic_id, window_id in (
             router.iter_thread_bindings_with_chat()
         )
-        if (chat_id, topic_id) == destination_key
+        if ((user_id if chat_id is None else chat_id), topic_id) == destination_key
         and window_id.casefold() != source_window_id
     }
     post_cutover_producers = (
@@ -546,6 +548,13 @@ def _plan_atomic_cutover(
         for user_id, chat_id, topic_id, window_id in retiring
         if (user_id, chat_id, topic_id, window_id.casefold()) not in known
     )
+
+
+def _effective_route_destination(
+    route: tuple[int, int | None, int, str],
+) -> tuple[int, int]:
+    user_id, chat_id, topic_id, _window_id = route
+    return (user_id if chat_id is None else chat_id, topic_id)
 
 
 def _validate_candidate(candidate: BindingCandidate) -> None:
