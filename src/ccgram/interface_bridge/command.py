@@ -11,6 +11,7 @@ from .protocol import ThreadId
 
 
 _HEX_KEY_CHARS = 64
+_LOWERCASE_HEX = frozenset("0123456789abcdef")
 _PRIVATE_FILE_MODE = 0o600
 
 
@@ -27,12 +28,14 @@ def issue_binding_code(
 ) -> str:
     """Issue one code using only private files; never log their contents."""
     key_text = _read_private_text(hmac_key_file, "HMAC key")
-    if len(key_text) != _HEX_KEY_CHARS:
-        raise BindingCommandError("HMAC key file must contain 32-byte hex")
+    if len(key_text) != _HEX_KEY_CHARS or not set(key_text) <= _LOWERCASE_HEX:
+        raise BindingCommandError("HMAC key file must contain 64 lowercase hex characters")
     try:
         key = bytes.fromhex(key_text)
     except ValueError as exc:
-        raise BindingCommandError("HMAC key file must contain 32-byte hex") from exc
+        raise BindingCommandError(
+            "HMAC key file must contain 64 lowercase hex characters"
+        ) from exc
     thread_id = _read_private_text(thread_id_file, "thread id")
     try:
         store = BindingStore(Path(binding_state), hmac_key=key)

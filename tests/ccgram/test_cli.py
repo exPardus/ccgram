@@ -235,3 +235,31 @@ class TestInterfaceBindCode:
         assert result.exit_code != 0
         assert "private permissions" in result.output
         assert "12345678" not in result.output
+
+    def test_refuses_uppercase_hmac_key_without_mutating_state(self, runner, tmp_path):
+        state = tmp_path / "binding.json"
+        key_file = tmp_path / "binding.key"
+        thread_file = tmp_path / "thread.id"
+        key_hex = "ab" * 32
+        self._private_file(key_file, key_hex.upper() + "\n")
+        self._private_file(thread_file, "12345678-1234-4abc-8def-1234567890ab\n")
+        BindingStore.create(state, key=bytes.fromhex(key_hex))
+        state_before = state.read_bytes()
+
+        result = runner.invoke(
+            cli,
+            [
+                "interface-bind-code",
+                "--binding-state",
+                str(state),
+                "--hmac-key-file",
+                str(key_file),
+                "--thread-id-file",
+                str(thread_file),
+            ],
+        )
+
+        assert result.exit_code != 0
+        assert "64 lowercase hex characters" in result.output
+        assert key_hex.upper() not in result.output
+        assert state.read_bytes() == state_before

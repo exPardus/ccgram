@@ -86,7 +86,7 @@ Until all six are closed and re-reviewed, do not run the code command against pr
 ## Reproducible evidence
 
 ```bash
-uv run pytest -q \
+uv run --extra dev pytest -q \
   tests/ccgram/test_cli.py \
   tests/ccgram/interface_bridge \
   tests/ccgram/handlers/test_interface_bridge.py \
