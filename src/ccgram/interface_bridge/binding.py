@@ -293,6 +293,12 @@ class BindingStore:
         with self._locked():
             return self._load_unlocked().active_binding
 
+    def pending_thread_id(self) -> ThreadId | None:
+        """Return only the typed target needed for an idle precondition check."""
+        with self._locked():
+            pending = self._load_unlocked().pending_code
+        return None if pending is None else pending.thread_id
+
     def assert_single_producer(
         self,
         destination: InterfaceDestination,

@@ -278,6 +278,46 @@ def status_cmd() -> None:
     status_main()
 
 
+# --- Interface binding command --------------------------------------------
+
+
+@cli.command("interface-bind-code")
+@click.option(
+    "--binding-state",
+    type=click.Path(path_type=Path, dir_okay=False),
+    required=True,
+    help="Existing private Interface binding-state file.",
+)
+@click.option(
+    "--hmac-key-file",
+    type=click.Path(path_type=Path, dir_okay=False),
+    required=True,
+    help="Private 0600 file containing the 32-byte key as hex.",
+)
+@click.option(
+    "--thread-id-file",
+    type=click.Path(path_type=Path, dir_okay=False),
+    required=True,
+    help="Private 0600 file containing the exact Interface thread UUID.",
+)
+def interface_bind_code_cmd(
+    binding_state: Path, hmac_key_file: Path, thread_id_file: Path
+) -> None:
+    """Issue one attended, ten-minute Interface binding code."""
+    from .interface_bridge.command import BindingCommandError, issue_binding_code
+
+    try:
+        code = issue_binding_code(
+            binding_state=binding_state,
+            hmac_key_file=hmac_key_file,
+            thread_id_file=thread_id_file,
+        )
+    except BindingCommandError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo("Binding code (single use; expires in 10 minutes):")
+    click.echo(code)
+
+
 # --- doctor command --------------------------------------------------------
 
 

@@ -1,11 +1,13 @@
 """Unit tests for CLI argument parsing and env var application."""
 
 import os
+import stat
 
 import pytest
 from click.testing import CliRunner
 
 from ccgram.cli import _FLAG_TO_ENV, apply_args_to_env, cli
+from ccgram.interface_bridge.binding import BindingStore
 
 _ALL_ENV_VARS = ["CCGRAM_LOG_LEVEL", *[env for _, env in _FLAG_TO_ENV]]
 
@@ -41,6 +43,7 @@ class TestCliCommands:
         assert "hook" in result.output
         assert "status" in result.output
         assert "doctor" in result.output
+        assert "interface-bind-code" in result.output
         assert "msg" not in result.output
 
     def test_run_help(self, runner):
@@ -166,3 +169,69 @@ class TestApplyArgsToEnv:
     def test_hide_thinking(self):
         apply_args_to_env(hide_thinking=True)
         assert os.environ["CCGRAM_HIDE_THINKING"] == "True"
+
+
+class TestInterfaceBindCode:
+    def _private_file(self, path, content: str) -> None:
+        path.write_text(content)
+        path.chmod(0o600)
+
+    def test_issues_one_real_code_without_echoing_inputs(self, runner, tmp_path):
+        state = tmp_path / "binding.json"
+        key_file = tmp_path / "binding.key"
+        thread_file = tmp_path / "thread.id"
+        key_hex = "ab" * 32
+        thread_id = "12345678-1234-4abc-8def-1234567890ab"
+        self._private_file(key_file, key_hex + "\n")
+        self._private_file(thread_file, thread_id + "\n")
+        BindingStore.create(state, key=bytes.fromhex(key_hex))
+
+        result = runner.invoke(
+            cli,
+            [
+                "interface-bind-code",
+                "--binding-state",
+                str(state),
+                "--hmac-key-file",
+                str(key_file),
+                "--thread-id-file",
+                str(thread_file),
+            ],
+        )
+
+        assert result.exit_code == 0
+        assert "single use" in result.output
+        assert "10 minutes" in result.output
+        assert key_hex not in result.output
+        assert thread_id not in result.output
+        code = result.output.splitlines()[-1]
+        assert len(code) >= 32
+        assert code not in state.read_text()
+        assert stat.S_IMODE(state.stat().st_mode) == 0o600
+
+    def test_refuses_nonprivate_input_files(self, runner, tmp_path):
+        state = tmp_path / "binding.json"
+        key_file = tmp_path / "binding.key"
+        thread_file = tmp_path / "thread.id"
+        key_hex = "ab" * 32
+        self._private_file(key_file, key_hex + "\n")
+        self._private_file(thread_file, "12345678-1234-4abc-8def-1234567890ab\n")
+        thread_file.chmod(0o644)
+        BindingStore.create(state, key=bytes.fromhex(key_hex))
+
+        result = runner.invoke(
+            cli,
+            [
+                "interface-bind-code",
+                "--binding-state",
+                str(state),
+                "--hmac-key-file",
+                str(key_file),
+                "--thread-id-file",
+                str(thread_file),
+            ],
+        )
+
+        assert result.exit_code != 0
+        assert "private permissions" in result.output
+        assert "12345678" not in result.output
