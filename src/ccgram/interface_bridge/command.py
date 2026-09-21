@@ -27,7 +27,7 @@ def issue_binding_code(
     now: datetime | None = None,
 ) -> str:
     """Issue one code using only private files; never log their contents."""
-    key_text = _read_private_text(hmac_key_file, "HMAC key")
+    key_text = read_private_text(hmac_key_file, "HMAC key")
     if len(key_text) != _HEX_KEY_CHARS or not set(key_text) <= _LOWERCASE_HEX:
         raise BindingCommandError("HMAC key file must contain 64 lowercase hex characters")
     try:
@@ -36,7 +36,7 @@ def issue_binding_code(
         raise BindingCommandError(
             "HMAC key file must contain 64 lowercase hex characters"
         ) from exc
-    thread_id = _read_private_text(thread_id_file, "thread id")
+    thread_id = read_private_text(thread_id_file, "thread id")
     try:
         store = BindingStore(Path(binding_state), hmac_key=key)
         return store.issue_code(
@@ -48,7 +48,7 @@ def issue_binding_code(
         raise BindingCommandError("binding code could not be issued") from exc
 
 
-def _read_private_text(path: Path, name: str) -> str:
+def read_private_text(path: Path, name: str) -> str:
     path = Path(path)
     try:
         info = path.lstat()

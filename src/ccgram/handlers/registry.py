@@ -24,6 +24,7 @@ from telegram.ext import (
 )
 from telegram.ext._utils.types import HandlerCallback
 
+from ..config import config
 from .callback_registry import dispatch as _dispatch_callback
 from .callback_registry import load_handlers as _load_callback_handlers
 from .agent_command import agent_command
@@ -36,6 +37,7 @@ from .commands import (
 )
 from .file_handler import handle_document_message, handle_photo_message
 from .inline import inline_query_handler, unsupported_content_handler
+from .interface_bridge import interface_bridge_text_handler
 from .live import live_command, panes_command, screenshot_command
 from .messaging_pipeline import toolcalls_command, verbose_command
 from .last_reply import last_command
@@ -118,6 +120,15 @@ def register_all(
     for spec in command_specs:
         application.add_handler(
             CommandHandler(spec.name, spec.handler, filters=group_filter)
+        )
+
+    if config.interface_bridge_enabled:
+        application.add_handler(
+            MessageHandler(
+                filters.TEXT & ~filters.COMMAND,
+                interface_bridge_text_handler,
+            ),
+            group=-2,
         )
 
     application.add_handler(

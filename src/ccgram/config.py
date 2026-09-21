@@ -8,9 +8,11 @@ The module-level `config` instance is imported by nearly every other module.
 Key class: Config (singleton instantiated as `config`).
 """
 
-import structlog
+import json
 import os
 from pathlib import Path
+
+import structlog
 
 from dotenv import load_dotenv
 
@@ -117,7 +119,7 @@ class Config:
         # Provider selection
         self.provider_name: str = os.getenv("CCGRAM_PROVIDER", "claude")
 
-        self._init_multiplexer()
+        self._init_backends()
 
         # Directory browser: show hidden (dot) directories
         self.show_hidden_dirs: bool = os.getenv(
@@ -205,6 +207,51 @@ class Config:
         """Select the terminal-multiplexer backend."""
         # tmux default; herdr and agterm opt-in.
         self.multiplexer_name: str = os.getenv("CCGRAM_MULTIPLEXER", "tmux")
+
+    def _init_backends(self) -> None:
+        self._init_multiplexer()
+        self._init_interface_bridge()
+
+    def _init_interface_bridge(self) -> None:
+        """Load the disabled-by-default direct Interface runtime settings."""
+        self.interface_bridge_enabled = os.getenv(
+            "CCGRAM_INTERFACE_BRIDGE_ENABLED", ""
+        ).lower() in ("1", "true", "yes")
+        self.interface_bridge_state_dir: Path | None = None
+        self.interface_bridge_proxy_argv: tuple[str, ...] = ()
+        self.interface_bridge_retired_window = os.getenv(
+            "CCGRAM_INTERFACE_BRIDGE_RETIRED_WINDOW", "@3"
+        ).strip()
+        if not self.interface_bridge_enabled:
+            return
+
+        raw_state_dir = os.getenv("CCGRAM_INTERFACE_BRIDGE_STATE_DIR", "").strip()
+        state_dir = Path(raw_state_dir).expanduser()
+        if not raw_state_dir or not state_dir.is_absolute():
+            raise ValueError(
+                "CCGRAM_INTERFACE_BRIDGE_STATE_DIR must be an absolute path"
+            )
+        raw_argv = os.getenv("CCGRAM_INTERFACE_BRIDGE_PROXY_ARGV", "").strip()
+        try:
+            argv = json.loads(raw_argv)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "CCGRAM_INTERFACE_BRIDGE_PROXY_ARGV must be a JSON string array"
+            ) from exc
+        if (
+            not isinstance(argv, list)
+            or not argv
+            or any(not isinstance(part, str) or not part for part in argv)
+        ):
+            raise ValueError(
+                "CCGRAM_INTERFACE_BRIDGE_PROXY_ARGV must be a JSON string array"
+            )
+        if not self.interface_bridge_retired_window:
+            raise ValueError(
+                "CCGRAM_INTERFACE_BRIDGE_RETIRED_WINDOW must be nonempty"
+            )
+        self.interface_bridge_state_dir = state_dir
+        self.interface_bridge_proxy_argv = tuple(argv)
 
     def _init_live_view(self) -> None:
         self.live_view_interval: int = max(

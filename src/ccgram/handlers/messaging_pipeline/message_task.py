@@ -13,6 +13,7 @@ from ccgram.delivery_contract import DeliveryReceipt
 
 ContentType: TypeAlias = Literal["text", "thinking", "tool_use", "tool_result"]
 MessageRole: TypeAlias = Literal["assistant", "user"]
+TargetKind: TypeAlias = Literal["window", "interface"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +24,7 @@ class ContentTask:
     parts: tuple[str, ...]
     content_type: ContentType = "text"
     role: MessageRole = "assistant"
+    target_kind: TargetKind = "window"
     tool_use_id: str | None = None
     tool_name: str | None = None
     thread_id: int | None = None

@@ -1034,6 +1034,11 @@ def _decode_thread_status(value: object) -> ThreadStatus:
     )
 
 
+def decode_thread_status(value: object) -> ThreadStatus:
+    """Decode the public status subobject from a validated thread snapshot."""
+    return _decode_thread_status(value)
+
+
 def _validate_codex_error_info(value: object) -> None:
     scalar_values = frozenset(
         {

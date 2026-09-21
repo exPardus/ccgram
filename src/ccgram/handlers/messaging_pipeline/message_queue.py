@@ -368,6 +368,8 @@ def _can_merge_tasks(base: ContentTask, candidate: MessageTask) -> bool:
     """
     if not isinstance(candidate, ContentTask):
         return False
+    if base.target_kind != "window" or candidate.target_kind != "window":
+        return False
     if (
         base.window_id != candidate.window_id
         or base.thread_id != candidate.thread_id
@@ -471,6 +473,7 @@ async def _merge_content_tasks(
             tool_use_id=first.tool_use_id,
             content_type=first.content_type,
             role=first.role,
+            target_kind=first.target_kind,
             thread_id=first.thread_id,
             chat_id=first.chat_id,
             delivery_receipts=tuple(merged_receipts),
@@ -540,6 +543,8 @@ async def _handle_content_task(
     """Route a content task through batching or normal processing."""
     if dispatch_state is None:
         dispatch_state = DispatchState()
+    if task.target_kind == "interface":
+        return DispatchResult(0, await _process_interface_content_task(client, task))
     if task.content_type == "thinking" and config.hide_thinking:
         return DispatchResult(0, DeliveryOutcome.INTENTIONALLY_DROPPED)
     if task.content_type in ("tool_use", "tool_result") and is_tool_calls_hidden(
@@ -592,6 +597,8 @@ def _is_ghost_window_task_at_enqueue(window_id: str) -> bool:
 
 def _is_stale_task(user_id: int, task: MessageTask) -> bool:
     """Return True when a queued task targets a confirmed-dead session."""
+    if isinstance(task, ContentTask) and task.target_kind == "interface":
+        return False
     if isinstance(task, StatusClearTask) or not task.window_id:
         return False
     if not is_window_live(task.window_id):
@@ -616,6 +623,8 @@ async def _flush_batch_for_task(
     user_id: int, task: MessageTask, client: TelegramClient
 ) -> None:
     """Flush any active batch for the topic that owns this task."""
+    if isinstance(task, ContentTask) and task.target_kind == "interface":
+        return
     tkey = thread_key(task.thread_id)
     if has_active_batch(user_id, tkey):
         await flush_batch(client, user_id, tkey)
@@ -970,6 +979,16 @@ async def _process_content_task(
     client: TelegramClient, user_id: int, task: ContentTask
 ) -> DeliveryOutcome:
     """Process a content message task and report whether it reached Telegram."""
+    if task.target_kind == "interface":
+        return await _process_interface_content_task(client, task)
+    return await _process_window_content_task(client, user_id, task)
+
+
+async def _process_window_content_task(
+    client: TelegramClient, user_id: int, task: ContentTask
+) -> DeliveryOutcome:
+    """Process content owned by a legacy multiplexer window."""
+
     if task.is_backlog_notice and (
         task.chat_id is None
         or thread_router.resolve_window_for_thread(
@@ -1039,6 +1058,28 @@ async def _process_content_task(
     return DeliveryOutcome.DELIVERED
 
 
+async def _process_interface_content_task(
+    client: TelegramClient, task: ContentTask
+) -> DeliveryOutcome:
+    """Deliver one validated direct part without touching window subsystems."""
+    if (
+        task.window_id
+        or task.chat_id is None
+        or task.thread_id is None
+        or task.content_type != "text"
+        or task.role != "assistant"
+        or len(task.parts) != 1
+    ):
+        return DeliveryOutcome.FAILED
+    sent = await rate_limit_send_message(
+        client,
+        task.chat_id,
+        task.parts[0],
+        **send_kwargs(task.thread_id),
+    )
+    return DeliveryOutcome.DELIVERED if sent else DeliveryOutcome.FAILED
+
+
 async def enqueue_content_message(
     client: TelegramClient,
     user_id: int,
@@ -1087,6 +1128,39 @@ async def enqueue_content_message(
     )
     queue.put_nowait(task)
     return True
+
+
+async def enqueue_interface_message(
+    client: TelegramClient,
+    *,
+    user_id: int,
+    chat_id: int,
+    topic_id: int,
+    text: str,
+    delivery_receipt: DeliveryReceipt,
+) -> None:
+    """Queue one direct Interface part without consulting window state."""
+    if any(
+        isinstance(value, bool) or not isinstance(value, int) or value <= 0
+        for value in (user_id, chat_id, topic_id)
+    ):
+        raise ValueError("Interface destination is invalid")
+    if not isinstance(text, str) or not text:
+        raise ValueError("Interface text must be nonempty")
+    if not isinstance(delivery_receipt, DeliveryReceipt):
+        raise TypeError("Interface delivery receipt is invalid")
+    delivery_receipt.track()
+    queue = get_or_create_queue(client, user_id)
+    queue.put_nowait(
+        ContentTask(
+            window_id="",
+            parts=(text,),
+            target_kind="interface",
+            thread_id=topic_id,
+            chat_id=chat_id,
+            delivery_receipts=(delivery_receipt,),
+        )
+    )
 
 
 async def enqueue_status_update(

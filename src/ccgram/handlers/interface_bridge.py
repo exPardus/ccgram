@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
+from telegram import Update
+from telegram.ext import ApplicationHandlerStop, ContextTypes
+
 from ..interface_bridge.binding import BindingConflict, BindingRejected
 from ..interface_bridge.ingress import ObservedThreadStatus
 from ..interface_bridge.runtime import (
@@ -97,3 +100,54 @@ class InterfaceBindingHandler:
             ValueError,
         ):
             return BindingRefusal()
+
+
+async def interface_bridge_text_handler(
+    update: Update, _context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Intercept only a recognized direct-topic binding or bound destination."""
+    from ..interface_bridge.service import BridgeTextMessage, get_interface_bridge
+    from .messaging_pipeline.message_sender import safe_reply
+
+    service = get_interface_bridge()
+    message = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if (
+        service is None
+        or message is None
+        or user is None
+        or chat is None
+        or message.text is None
+        or message.message_thread_id is None
+        or message.direct_messages_topic is None
+        or message.direct_messages_topic.user is None
+        or message.direct_messages_topic.topic_id != message.message_thread_id
+    ):
+        return
+    topic_user = message.direct_messages_topic.user
+    result = await service.handle_text(
+        BridgeTextMessage(
+            sender_user_id=user.id,
+            chat_id=chat.id,
+            topic_id=message.message_thread_id,
+            update_id=update.update_id,
+            message_id=message.message_id,
+            text=message.text,
+            chat_type=chat.type,
+            account_label=user.full_name,
+            topic_label=topic_user.full_name,
+            is_new_message=update.message is message,
+            is_edited=update.edited_message is message,
+            is_forwarded=message.forward_origin is not None,
+            is_bot=user.is_bot,
+            is_channel_post=update.channel_post is message,
+        )
+    )
+    if not result.consumed:
+        return
+    if result.confirmation is not None:
+        await safe_reply(message, result.confirmation.summary)
+    elif result.refused:
+        await safe_reply(message, "Interface request refused.")
+    raise ApplicationHandlerStop

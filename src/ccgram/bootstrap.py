@@ -355,6 +355,9 @@ async def bootstrap_application(application: Application) -> None:
     await _adopt_unbound_windows(PTBTelegramClient(application.bot))
     verify_hooks_installed()
     wire_runtime_callbacks()
+    from .interface_bridge.service import start_interface_bridge
+
+    await start_interface_bridge(application)
     await start_session_monitor(application)
     start_status_polling(application)
     start_event_stream(application)
@@ -376,6 +379,10 @@ async def stop_delivery_runtime() -> None:
     before any consumer that could enqueue new work is gone.
     """
     global _status_poll_task, session_monitor
+
+    from .interface_bridge.service import stop_interface_bridge
+
+    await stop_interface_bridge()
 
     if _status_poll_task is not None:
         _status_poll_task.cancel()
@@ -453,8 +460,10 @@ def reset_for_testing() -> None:
     session_monitor = None
     # Lazy: test reset must also discard ephemeral input correlations.
     from .handlers.telegram_origin import clear_pending_telegram_injections
+    from .interface_bridge.service import reset_for_testing as reset_interface_bridge
 
     clear_pending_telegram_injections()
+    reset_interface_bridge()
     _status_poll_task = None
     clear_active_monitor()
 

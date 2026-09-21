@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from ..thread_router import ThreadRouter
 
 
-_STATE_VERSION = 1
+_STATE_VERSION = 2
 _CODE_LIFETIME = timedelta(minutes=10)
 _AUDIT_LIMIT = 256
 _MIN_HMAC_KEY_BYTES = 32
@@ -115,7 +115,12 @@ class DisabledLegacyRoute:
 
 @dataclass(frozen=True, slots=True)
 class _AuditRecord:
-    event: Literal["code_issued", "code_redeemed", "legacy_routes_disabled"]
+    event: Literal[
+        "code_issued",
+        "code_redeemed",
+        "legacy_routes_disabled",
+        "direct_runtime_disabled",
+    ]
     at: datetime
 
 
@@ -125,6 +130,7 @@ class _State:
     active_binding: InterfaceBinding | None = None
     redeemed_code: _RedeemedBindingCode | None = None
     disabled_routes: tuple[DisabledLegacyRoute, ...] = ()
+    direct_runtime_enabled: bool = True
     audit: tuple[_AuditRecord, ...] = ()
 
 
@@ -283,6 +289,7 @@ class BindingStore:
                     redeemed_at=redeemed_at,
                 ),
                 disabled_routes=(*state.disabled_routes, *additions),
+                direct_runtime_enabled=True,
                 audit=audit,
             )
             self._write_unlocked(new_state)
@@ -377,7 +384,11 @@ class BindingStore:
 
     @staticmethod
     def _install_route_predicate_unlocked(router: ThreadRouter, state: _State) -> None:
-        disabled = frozenset(_route_key(route) for route in state.disabled_routes)
+        disabled = (
+            frozenset(_route_key(route) for route in state.disabled_routes)
+            if state.direct_runtime_enabled
+            else frozenset()
+        )
 
         def route_is_disabled(
             user_id: int,
@@ -397,10 +408,38 @@ class BindingStore:
         window_id: str,
     ) -> bool:
         with self._locked():
-            disabled = {
-                _route_key(route) for route in self._load_unlocked().disabled_routes
-            }
+            state = self._load_unlocked()
+            disabled = (
+                {_route_key(route) for route in state.disabled_routes}
+                if state.direct_runtime_enabled
+                else set()
+            )
         return (user_id, chat_id, topic_id, window_id.casefold()) in disabled
+
+    def direct_runtime_enabled(self) -> bool:
+        """Return the durable startup switch for the direct writer."""
+        with self._locked():
+            return self._load_unlocked().direct_runtime_enabled
+
+    def disable_direct_runtime(
+        self, router: ThreadRouter, *, now: datetime | None = None
+    ) -> None:
+        """Persist rollback before restoring preserved legacy route overlays."""
+        disabled_at = _validated_time(now if now is not None else datetime.now(UTC))
+        with self._locked():
+            state = self._load_unlocked()
+            if state.active_binding is None:
+                raise BindingRejected("an active binding is required for rollback")
+            if state.direct_runtime_enabled:
+                state = replace(
+                    state,
+                    direct_runtime_enabled=False,
+                    audit=_append_audit(
+                        state.audit, "direct_runtime_disabled", disabled_at
+                    ),
+                )
+                self._write_unlocked(state)
+            self._install_route_predicate_unlocked(router, state)
 
     def _load_unlocked(self) -> _State:
         try:
@@ -626,7 +665,12 @@ def _candidate_shape_is_valid(candidate: object) -> bool:
 
 def _append_audit(
     audit: tuple[_AuditRecord, ...],
-    event: Literal["code_issued", "code_redeemed", "legacy_routes_disabled"],
+    event: Literal[
+        "code_issued",
+        "code_redeemed",
+        "legacy_routes_disabled",
+        "direct_runtime_disabled",
+    ],
     at: datetime,
 ) -> tuple[_AuditRecord, ...]:
     return (*audit, _AuditRecord(event=event, at=at))[-_AUDIT_LIMIT:]
@@ -702,6 +746,7 @@ def _encode_state(state: _State) -> dict[str, Any]:
             }
             for route in state.disabled_routes
         ],
+        "direct_runtime_enabled": state.direct_runtime_enabled,
         "audit": [
             {"event": record.event, "at": _iso(record.at)} for record in state.audit
         ],
@@ -709,7 +754,7 @@ def _encode_state(state: _State) -> dict[str, Any]:
 
 
 def _decode_state(raw: Any) -> _State:
-    expected_keys = {
+    version_one_keys = {
         "version",
         "pending_code",
         "active_binding",
@@ -717,21 +762,35 @@ def _decode_state(raw: Any) -> _State:
         "disabled_routes",
         "audit",
     }
-    if not isinstance(raw, dict) or set(raw) != expected_keys:
+    version_two_keys = version_one_keys | {"direct_runtime_enabled"}
+    if not isinstance(raw, dict) or set(raw) not in (
+        version_one_keys,
+        version_two_keys,
+    ):
         raise BindingStateError("binding state is corrupt")
-    if type(raw["version"]) is not int or raw["version"] != _STATE_VERSION:
+    if type(raw["version"]) is not int or raw["version"] not in (1, _STATE_VERSION):
         raise BindingStateError("binding state version is unsupported")
+    if raw["version"] == 1 and set(raw) != version_one_keys:
+        raise BindingStateError("binding state is corrupt")
+    if raw["version"] == _STATE_VERSION and set(raw) != version_two_keys:
+        raise BindingStateError("binding state is corrupt")
     pending = _decode_pending_code(raw["pending_code"])
     binding = _decode_active_binding(raw["active_binding"])
     redeemed = _decode_redeemed_code(raw["redeemed_code"])
     disabled_routes = _decode_disabled_routes(raw["disabled_routes"])
     audit = _decode_audit_records(raw["audit"])
+    direct_runtime_enabled = raw.get("direct_runtime_enabled", True)
+    if not isinstance(direct_runtime_enabled, bool):
+        raise BindingStateError("binding state is corrupt")
+    if not direct_runtime_enabled and binding is None:
+        raise BindingStateError("binding state is corrupt")
     _validate_state_relationships(pending, binding, redeemed, disabled_routes)
     return _State(
         pending_code=pending,
         active_binding=binding,
         redeemed_code=redeemed,
         disabled_routes=disabled_routes,
+        direct_runtime_enabled=direct_runtime_enabled,
         audit=audit,
     )
 
@@ -894,11 +953,21 @@ def _decode_audit(raw: Any) -> _AuditRecord:
     if not isinstance(raw, dict) or set(raw) != {"event", "at"}:
         raise BindingStateError("binding state is corrupt")
     event = raw["event"]
-    if event not in {"code_issued", "code_redeemed", "legacy_routes_disabled"}:
+    if event not in {
+        "code_issued",
+        "code_redeemed",
+        "legacy_routes_disabled",
+        "direct_runtime_disabled",
+    }:
         raise BindingStateError("binding state is corrupt")
     return _AuditRecord(
         event=cast(
-            Literal["code_issued", "code_redeemed", "legacy_routes_disabled"],
+            Literal[
+                "code_issued",
+                "code_redeemed",
+                "legacy_routes_disabled",
+                "direct_runtime_disabled",
+            ],
             event,
         ),
         at=_parse_time(raw["at"]),

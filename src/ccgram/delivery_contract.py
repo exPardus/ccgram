@@ -11,8 +11,9 @@ nothing about Telegram, handlers, queues, or session monitoring.
 from __future__ import annotations
 
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
+from collections.abc import Callable
 
 
 class DeliveryOutcome(Enum):
@@ -31,6 +32,9 @@ class DeliveryReceipt:
     _pending: int = 0
     _closed: bool = False
     failed: bool = False
+    on_settle: Callable[[DeliveryOutcome], None] | None = field(
+        default=None, compare=False, repr=False
+    )
 
     def track(self) -> None:
         if self._closed:
@@ -43,6 +47,8 @@ class DeliveryReceipt:
         self._pending -= 1
         if outcome is DeliveryOutcome.FAILED:
             self.failed = True
+        if self.on_settle is not None:
+            self.on_settle(outcome)
 
     def fail(self) -> None:
         """Record a producer-side failure that prevented safe enqueueing."""

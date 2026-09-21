@@ -57,6 +57,51 @@ class TestConfigValid:
 
 
 @pytest.mark.usefixtures("_base_env")
+class TestInterfaceBridgeConfig:
+    def test_disabled_by_default_ignores_unrelated_bridge_inputs(self, monkeypatch):
+        monkeypatch.setenv("CCGRAM_INTERFACE_BRIDGE_STATE_DIR", "relative")
+        monkeypatch.setenv("CCGRAM_INTERFACE_BRIDGE_PROXY_ARGV", "not-json")
+
+        cfg = Config()
+
+        assert cfg.interface_bridge_enabled is False
+        assert cfg.interface_bridge_state_dir is None
+        assert cfg.interface_bridge_proxy_argv == ()
+
+    def test_enabled_requires_absolute_state_and_typed_proxy_argv(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("CCGRAM_INTERFACE_BRIDGE_ENABLED", "true")
+        monkeypatch.setenv("CCGRAM_INTERFACE_BRIDGE_STATE_DIR", str(tmp_path))
+        monkeypatch.setenv(
+            "CCGRAM_INTERFACE_BRIDGE_PROXY_ARGV",
+            '["codex", "app-server"]',
+        )
+
+        cfg = Config()
+
+        assert cfg.interface_bridge_enabled is True
+        assert cfg.interface_bridge_state_dir == tmp_path
+        assert cfg.interface_bridge_proxy_argv == ("codex", "app-server")
+
+    def test_enabled_refuses_relative_state_dir(self, monkeypatch):
+        monkeypatch.setenv("CCGRAM_INTERFACE_BRIDGE_ENABLED", "true")
+        monkeypatch.setenv("CCGRAM_INTERFACE_BRIDGE_STATE_DIR", "relative")
+        monkeypatch.setenv("CCGRAM_INTERFACE_BRIDGE_PROXY_ARGV", '["fake"]')
+
+        with pytest.raises(ValueError, match="absolute"):
+            Config()
+
+    def test_enabled_refuses_untyped_proxy_argv(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("CCGRAM_INTERFACE_BRIDGE_ENABLED", "true")
+        monkeypatch.setenv("CCGRAM_INTERFACE_BRIDGE_STATE_DIR", str(tmp_path))
+        monkeypatch.setenv("CCGRAM_INTERFACE_BRIDGE_PROXY_ARGV", '"fake"')
+
+        with pytest.raises(ValueError, match="JSON string array"):
+            Config()
+
+
+@pytest.mark.usefixtures("_base_env")
 class TestOwnWindowId:
     def test_own_window_id_default_none(self):
         cfg = Config()

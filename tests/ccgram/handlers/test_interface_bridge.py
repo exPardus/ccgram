@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from telegram.ext import ApplicationHandlerStop
 
 from ccgram.handlers.interface_bridge import (
     BindingCommandMessage,
     BindingRefusal,
     InterfaceBindingHandler,
+    interface_bridge_text_handler,
 )
 from ccgram.interface_bridge.binding import BindingStore
 from ccgram.interface_bridge.command import issue_binding_code
@@ -25,6 +28,7 @@ from ccgram.interface_bridge.projector import (
 )
 from ccgram.interface_bridge.protocol import ThreadId, ThreadStatus
 from ccgram.interface_bridge.runtime import BindingConfirmation, InterfaceBridgeRuntime
+from ccgram.interface_bridge.service import BridgeHandleResult
 from ccgram.thread_router import ThreadRouter
 
 
@@ -39,6 +43,51 @@ class NoopClient:
     async def steer_turn(self, thread_id, turn_id, text, client_id):
         raise AssertionError("no ingress expected")
 
+
+async def test_ptb_adapter_consumes_only_recognized_direct_topic() -> None:
+    service = MagicMock()
+    service.handle_text = AsyncMock(return_value=BridgeHandleResult(consumed=True))
+    message = MagicMock()
+    message.text = "hello"
+    message.message_thread_id = 303
+    message.message_id = 11
+    message.forward_origin = None
+    message.direct_messages_topic.topic_id = 303
+    message.direct_messages_topic.user = MagicMock(full_name="Interface")
+    user = MagicMock(id=101, full_name="Operator", is_bot=False)
+    chat = MagicMock(id=101, type="private")
+    update = MagicMock(
+        effective_message=message,
+        effective_user=user,
+        effective_chat=chat,
+        update_id=10,
+        message=message,
+        edited_message=None,
+        channel_post=None,
+    )
+    with (
+        patch(
+            "ccgram.interface_bridge.service.get_interface_bridge",
+            return_value=service,
+        ),
+        patch(
+            "ccgram.handlers.messaging_pipeline.message_sender.safe_reply",
+            new_callable=AsyncMock,
+        ),
+        pytest.raises(ApplicationHandlerStop),
+    ):
+        await interface_bridge_text_handler(update, MagicMock())
+
+    candidate = service.handle_text.await_args.args[0]
+    assert (candidate.sender_user_id, candidate.chat_id, candidate.topic_id) == (
+        101,
+        101,
+        303,
+    )
+    assert (candidate.account_label, candidate.topic_label) == (
+        "Operator",
+        "Interface",
+    )
 
 def make_handler(tmp_path):
     store = BindingStore.create(tmp_path / "binding.json", key=b"b" * 32)

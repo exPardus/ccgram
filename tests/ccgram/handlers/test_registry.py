@@ -15,6 +15,7 @@ from ccgram.handlers.registry import (
     _log_command_update,
     register_all,
 )
+from ccgram.handlers.interface_bridge import interface_bridge_text_handler
 
 
 def _stub_handler():
@@ -105,3 +106,21 @@ def test_register_all_command_handlers_precede_message_command_fallback():
 
     assert last_command_idx >= 0 and first_message_idx >= 0
     assert last_command_idx < first_message_idx
+
+
+def test_opt_in_interface_text_interceptor_precedes_legacy_text(monkeypatch):
+    app = _make_app()
+    monkeypatch.setattr(
+        "ccgram.handlers.registry.config.interface_bridge_enabled", True
+    )
+
+    register_all(app, filters.ALL)
+
+    bridge_calls = [
+        call
+        for call in app.add_handler.call_args_list
+        if isinstance(call.args[0], MessageHandler)
+        and call.args[0].callback is interface_bridge_text_handler
+    ]
+    assert len(bridge_calls) == 1
+    assert bridge_calls[0].kwargs == {"group": -2}

@@ -66,22 +66,20 @@ Rollback order is strict:
 
 1. Stop accepting new direct-topic ingress.
 2. Independently observe the exact Interface thread as idle.
-3. Call `rollback_to_retired_route`; it first quiesces all direct runtime methods, then removes the in-process dormant overlay.
+3. Call `rollback_to_retired_route`; it first quiesces all direct runtime methods, durably disables direct startup in the private binding state, then removes the dormant overlay.
 4. Verify the preserved retired route resolves again and the direct runtime rejects ingress and projection.
-5. Disable direct-runtime startup before any process restart. Preserve the binding state and ledgers for investigation and a possible attended reactivation; delete nothing.
+5. Preserve the binding state and ledgers for investigation; delete nothing. A restart reads the durable disabled state, restores the preserved legacy route, and does not start a direct writer.
 
-Creating a new enabled runtime from the still-active binding state reinstalls the dormant overlay. That is why disabling startup is part of rollback, not an optional follow-up.
+The binding and retired-route history remain present after rollback. Reactivation requires a separately reviewed attended state transition; changing the environment switch alone cannot silently re-enable the direct writer.
 
 ## Remaining blockers
 
-1. The framework-neutral redemption handler is not registered with PTB, and direct text is not intercepted ahead of legacy window routing.
-2. Opt-in config, bootstrap lifecycle, private-file provisioning, and service ownership are not wired.
-3. Projected delivery is not connected to CCGram's Telegram queue and durable send receipts.
-4. Reconnect/backfill recovery for an accepted-but-not-queued projection is not implemented.
-5. Rollback startup state is not durable config; the operator must not rely on the process-local overlay change across restart.
-6. Validation is offline with fake transports. No live Codex root, Telegram destination, or production service has been exercised.
+1. Historical reconnect/backfill is not supported. An active-binding cold restart or incomplete projection ledger refuses startup instead of guessing, replaying, or creating a second writer.
+2. Telegram delivery acknowledgements are durable and remain distinct from consumption acknowledgements. No authenticated Telegram consumption signal is wired, so consumption remains `unknown`.
+3. Private-file provisioning and service-unit ownership have not been added to the owning deployment repository.
+4. Validation is offline with fake transports. No live Codex root, Telegram destination, or production service has been exercised.
 
-Until all six are closed and re-reviewed, do not run the code command against production, redeem a code, enable the direct runtime, mute a live route, or stop the retired mirror.
+Until all four are closed and re-reviewed, do not run the code command against production, redeem a code, enable the direct runtime, mute a live route, or stop the retired mirror.
 
 ## Reproducible evidence
 
@@ -90,12 +88,18 @@ uv run --extra dev pytest -q \
   tests/ccgram/test_cli.py \
   tests/ccgram/interface_bridge \
   tests/ccgram/handlers/test_interface_bridge.py \
+  tests/ccgram/handlers/test_interface_delivery.py \
+  tests/ccgram/handlers/test_registry.py \
+  tests/ccgram/test_bootstrap.py \
+  tests/ccgram/test_config.py \
+  tests/ccgram/handlers/messaging_pipeline/test_message_queue.py \
   tests/ccgram/test_thread_router.py \
   tests/integration/test_codex_interface_offline_topology.py
 
 uv run ruff check \
   src/ccgram/interface_bridge \
   src/ccgram/handlers/interface_bridge.py \
+  src/ccgram/handlers/interface_delivery.py \
   tests/ccgram/interface_bridge \
   tests/ccgram/handlers/test_interface_bridge.py \
   tests/integration/test_codex_interface_offline_topology.py

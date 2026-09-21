@@ -205,7 +205,11 @@ def test_idle_rollback_quiesces_direct_runtime_and_restores_route_overlay(
     )
 
     assert router.get_window_for_chat_thread(101, 303) == "@3"
-    assert binding.legacy_route_is_disabled(101, 303, None, "@3")
+    assert not binding.legacy_route_is_disabled(101, 303, None, "@3")
+    assert not binding.direct_runtime_enabled()
+    restored = BindingStore(tmp_path / "binding.json", hmac_key=b"b" * 32)
+    restored.install_route_predicate(router)
+    assert router.get_window_for_chat_thread(101, 303) == "@3"
     with pytest.raises(RuntimeRejected, match="quiesced"):
         runtime.project(object())
     assert binding.active_binding() is not None

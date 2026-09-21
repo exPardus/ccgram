@@ -190,7 +190,8 @@ def test_state_is_versioned_private_and_audit_is_content_free(tmp_path, caplog) 
     state = json.loads(path.read_text())
     audit_text = json.dumps(state["audit"])
     mode = stat.S_IMODE(path.stat().st_mode)
-    assert state["version"] == 1
+    assert state["version"] == 2
+    assert state["direct_runtime_enabled"] is True
     assert mode == 0o600
     assert code not in audit_text
     assert str(PRIVATE_TOPIC.chat_id) not in audit_text
@@ -207,6 +208,20 @@ def test_corrupt_state_fails_closed(tmp_path) -> None:
 
     with pytest.raises(BindingStateError, match="corrupt"):
         BindingStore(path, hmac_key=b"k" * 32)
+
+
+def test_version_one_state_loads_with_direct_runtime_enabled(tmp_path) -> None:
+    path = tmp_path / "bridge.json"
+    BindingStore.create(path, key=b"k" * 32)
+    state = json.loads(path.read_text())
+    state["version"] = 1
+    state.pop("direct_runtime_enabled")
+    path.write_text(json.dumps(state))
+    path.chmod(0o600)
+
+    restored = BindingStore(path, hmac_key=b"k" * 32)
+
+    assert restored.direct_runtime_enabled()
 
 
 def test_permissive_state_fails_closed(tmp_path) -> None:

@@ -191,9 +191,7 @@ class InterfaceBridgeRuntime:
             raise RuntimeRejected("no active Interface binding exists")
         self._require_idle(observed, active.thread_id)
         self._quiesced = True
-        self._router.set_disabled_route_predicate(
-            lambda _user_id, _chat_id, _topic_id, _window_id: False
-        )
+        self._binding.disable_direct_runtime(self._router)
 
     def _destination_fingerprint(self, binding: InterfaceBinding) -> str:
         destination = binding.destination

@@ -174,6 +174,10 @@ class TestBootstrapApplication:
                 side_effect=lambda: order.append("wire"),
             ),
             patch(
+                "ccgram.interface_bridge.service.start_interface_bridge",
+                new=AsyncMock(side_effect=lambda _app: order.append("interface")),
+            ),
+            patch(
                 "ccgram.bootstrap.start_session_monitor",
                 new=AsyncMock(side_effect=lambda _app: order.append("monitor")),
             ),
@@ -199,6 +203,7 @@ class TestBootstrapApplication:
             "adopt",
             "hooks",
             "wire",
+            "interface",
             "monitor",
             "polling",
             "miniapp",
@@ -252,6 +257,10 @@ class TestShutdownRuntime:
 
         with (
             patch(
+                "ccgram.interface_bridge.service.stop_interface_bridge",
+                new=AsyncMock(side_effect=lambda: order.append("interface")),
+            ),
+            patch(
                 "ccgram.event_stream_monitor.get_active_event_stream",
                 return_value=stream,
             ),
@@ -263,7 +272,7 @@ class TestShutdownRuntime:
         ):
             await bootstrap.stop_delivery_runtime()
 
-        assert order == ["monitor", "stream", "drain", "commit"]
+        assert order == ["interface", "monitor", "stream", "drain", "commit"]
 
     async def test_handles_no_running_components(self):
         bootstrap._status_poll_task = None
