@@ -89,6 +89,43 @@ async def test_ptb_adapter_consumes_only_recognized_direct_topic() -> None:
         "Interface",
     )
 
+
+async def test_ptb_adapter_propagates_nonbinding_private_topic_text() -> None:
+    service = MagicMock()
+    service.handle_text = AsyncMock(return_value=BridgeHandleResult(consumed=False))
+    message = MagicMock()
+    message.text = "ordinary legacy text"
+    message.message_thread_id = 303
+    message.message_id = 11
+    message.forward_origin = None
+    message.direct_messages_topic.topic_id = 303
+    message.direct_messages_topic.user = MagicMock(full_name="Legacy topic")
+    user = MagicMock(id=101, full_name="Operator", is_bot=False)
+    chat = MagicMock(id=101, type="private")
+    update = MagicMock(
+        effective_message=message,
+        effective_user=user,
+        effective_chat=chat,
+        update_id=10,
+        message=message,
+        edited_message=None,
+        channel_post=None,
+    )
+    with (
+        patch(
+            "ccgram.interface_bridge.service.get_interface_bridge",
+            return_value=service,
+        ),
+        patch(
+            "ccgram.handlers.messaging_pipeline.message_sender.safe_reply",
+            new_callable=AsyncMock,
+        ) as reply,
+    ):
+        await interface_bridge_text_handler(update, MagicMock())
+
+    service.handle_text.assert_awaited_once()
+    reply.assert_not_awaited()
+
 def make_handler(tmp_path):
     store = BindingStore.create(tmp_path / "binding.json", key=b"b" * 32)
     router = ThreadRouter(

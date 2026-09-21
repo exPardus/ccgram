@@ -180,7 +180,14 @@ def _service(tmp_path):
 async def test_service_binds_intercepts_ingress_and_projects_visible_only(tmp_path):
     service, binding, router, client, delivered = _service(tmp_path)
     await service.start()
+    assert not (await service.handle_text(_message("ordinary legacy text"))).consumed
     code = binding.issue_code(THREAD_ID, now=datetime.now(UTC))
+
+    assert not (await service.handle_text(_message("still ordinary"))).consumed
+    wrong_code = ("A" if code[0] != "A" else "B") + code[1:]
+    wrong = await service.handle_text(_message(wrong_code))
+    assert wrong.consumed and wrong.refused
+    assert binding.active_binding() is None
 
     confirmed = await service.handle_text(_message(code))
     assert confirmed.consumed and confirmed.confirmation is not None

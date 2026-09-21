@@ -31,6 +31,10 @@ _MIN_HMAC_KEY_BYTES = 32
 _PRIVATE_FILE_MODE = 0o600
 _MAX_REASON_LENGTH = 64
 _REASON_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
+_BINDING_CODE_LENGTH = 43
+_BINDING_CODE_CHARACTERS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+)
 
 
 class BindingStateError(RuntimeError):
@@ -299,7 +303,6 @@ class BindingStore:
     def active_binding(self) -> InterfaceBinding | None:
         with self._locked():
             return self._load_unlocked().active_binding
-
     def pending_thread_id(self) -> ThreadId | None:
         """Return only the typed target needed for an idle precondition check."""
         with self._locked():
@@ -974,6 +977,15 @@ def _decode_audit(raw: Any) -> _AuditRecord:
     )
 
 
+def is_binding_code_attempt(value: object) -> bool:
+    """Recognize the exact URL-safe shape emitted for a 32-byte binding code."""
+    return (
+        isinstance(value, str)
+        and len(value) == _BINDING_CODE_LENGTH
+        and set(value) <= _BINDING_CODE_CHARACTERS
+    )
+
+
 __all__ = [
     "BindingCandidate",
     "BindingConflict",
@@ -984,4 +996,5 @@ __all__ = [
     "InterfaceBinding",
     "InterfaceDestination",
     "PendingBindingCode",
+    "is_binding_code_attempt",
 ]

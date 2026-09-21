@@ -17,7 +17,7 @@ from typing import Any, Protocol
 
 from ..telegram_client import PTBTelegramClient, TelegramClient
 from ..thread_router import ThreadRouter
-from .binding import BindingStore, InterfaceDestination
+from .binding import BindingStore, InterfaceDestination, is_binding_code_attempt
 from .client import CODEX_APP_SERVER_0_155_1_SCHEMA_HASH, CodexAppServerClient
 from .command import read_private_text
 from .ingress import (
@@ -225,6 +225,11 @@ class InterfaceBridgeService:
 
         binding = self._binding.active_binding()
         if binding is None:
+            if (
+                self._binding.pending_thread_id() != self._expected_thread_id
+                or not is_binding_code_attempt(message.text)
+            ):
+                return BridgeHandleResult(consumed=False)
             return self._handle_binding(message)
 
         if not self._is_bound_destination(message):
